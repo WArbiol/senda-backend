@@ -1,0 +1,225 @@
+from datetime import UTC, datetime, timedelta
+
+import jwt
+import pytest
+from httpx import AsyncClient
+
+from app.core.config import Settings
+
+
+@pytest.mark.asyncio
+async def test_sync_push_pull_lww_and_append_only_review_logs(client: AsyncClient) -> None:
+    t1 = datetime(2026, 5, 1, 10, 0, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(minutes=5)
+    t0 = t1 - timedelta(minutes=5)
+
+    # Push initial entities across all 6 syncable types
+    push_resp = await client.post(
+        "/api/v1/sync/push",
+        json={
+            "mutations": [
+                {
+                    "entity_type": "deck_options",
+                    "entity_id": "opt-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "opt-1",
+                        "name": "Padrão Senda",
+                        "desired_retention": 0.90,
+                        "new_cards_per_day": 20,
+                    },
+                },
+                {
+                    "entity_type": "deck",
+                    "entity_id": "deck-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "deck-1",
+                        "options_id": "opt-1",
+                        "name": "Inglês Diário",
+                        "target_lang": "en",
+                    },
+                },
+                {
+                    "entity_type": "note",
+                    "entity_id": "note-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "note-1",
+                        "deck_id": "deck-1",
+                        "front": "Barba por fazer",
+                        "word": "Stubble",
+                    },
+                },
+                {
+                    "entity_type": "note_example",
+                    "entity_id": "ex-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "ex-1",
+                        "note_id": "note-1",
+                        "position": 0,
+                        "sentence": "He had two days of stubble.",
+                        "translation": "Ele estava com a barba por fazer há dois dias.",
+                    },
+                },
+                {
+                    "entity_type": "card",
+                    "entity_id": "card-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "card-1",
+                        "note_id": "note-1",
+                        "deck_id": "deck-1",
+                        "state": "review",
+                        "reps": 1,
+                    },
+                },
+                {
+                    "entity_type": "review_log",
+                    "entity_id": "rev-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "rev-1",
+                        "card_id": "card-1",
+                        "deck_id": "deck-1",
+                        "rating": 3,
+                        "state_before": "new",
+                        "reviewed_at": t1.isoformat(),
+                    },
+                },
+            ]
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert push_resp.status_code == 200
+    assert push_resp.json()["applied"] == 6
+    assert push_resp.json()["skipped"] == 0
+
+    # Push stale update (t0 < t1) for deck-1 and duplicate review_log rev-1 -> both skipped!
+    stale_resp = await client.post(
+        "/api/v1/sync/push",
+        json={
+            "mutations": [
+                {
+                    "entity_type": "deck",
+                    "entity_id": "deck-1",
+                    "operation": "upsert",
+                    "updated_at": t0.isoformat(),
+                    "payload": {"id": "deck-1", "name": "Nome Antigo Stale"},
+                },
+                {
+                    "entity_type": "review_log",
+                    "entity_id": "rev-1",
+                    "operation": "upsert",
+                    "updated_at": t2.isoformat(),
+                    "payload": {
+                        "id": "rev-1",
+                        "card_id": "card-1",
+                        "deck_id": "deck-1",
+                        "rating": 1,
+                        "state_before": "review",
+                    },
+                },
+            ]
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert stale_resp.status_code == 200
+    assert stale_resp.json()["applied"] == 0
+    assert stale_resp.json()["skipped"] == 2
+
+    # Pull all and verify deck still has t1 name and review_log still has rating=3
+    pull_all = await client.get(
+        "/api/v1/sync/pull",
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert pull_all.status_code == 200
+    records = pull_all.json()["records"]
+    assert len(records) == 6
+    deck_rec = next(r for r in records if r["entity_type"] == "deck" and r["entity_id"] == "deck-1")
+    assert deck_rec["payload"]["name"] == "Inglês Diário"
+    rev_rec = next(
+        r for r in records if r["entity_type"] == "review_log" and r["entity_id"] == "rev-1"
+    )
+    assert rev_rec["payload"]["rating"] == 3
+
+    # Push newer update (t2 > t1) -> wins LWW!
+    newer_resp = await client.post(
+        "/api/v1/sync/push",
+        json={
+            "mutations": [
+                {
+                    "entity_type": "deck",
+                    "entity_id": "deck-1",
+                    "operation": "upsert",
+                    "updated_at": t2.isoformat(),
+                    "payload": {"id": "deck-1", "name": "Inglês Avançado"},
+                }
+            ]
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert newer_resp.status_code == 200
+    assert newer_resp.json()["applied"] == 1
+
+    # Delta pull since t1 -> returns ONLY deck-1 updated at t2!
+    delta = await client.get(
+        "/api/v1/sync/pull",
+        params={"since": t1.isoformat()},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert delta.status_code == 200
+    delta_records = delta.json()["records"]
+    assert len(delta_records) == 1
+    assert delta_records[0]["entity_id"] == "deck-1"
+    assert delta_records[0]["payload"]["name"] == "Inglês Avançado"
+
+
+@pytest.mark.asyncio
+async def test_sync_isolates_records_between_users(
+    client: AsyncClient, test_settings: Settings
+) -> None:
+    t1 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+    secret = test_settings.supabase_jwt_secret.get_secret_value()
+    token_user_b = jwt.encode(
+        {
+            "sub": "99999999-9999-9999-9999-999999999999",
+            "aud": "authenticated",
+            "exp": datetime.now(UTC) + timedelta(hours=1),
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+    # User A pushes a deck
+    await client.post(
+        "/api/v1/sync/push",
+        json={
+            "mutations": [
+                {
+                    "entity_type": "deck",
+                    "entity_id": "deck-user-a",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {"id": "deck-user-a", "name": "Privado A"},
+                }
+            ]
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+
+    # User B pulls -> sees zero records from User A
+    pull_b = await client.get(
+        "/api/v1/sync/pull",
+        headers={"Authorization": f"Bearer {token_user_b}"},
+    )
+    assert pull_b.status_code == 200
+    assert pull_b.json()["user_id"] == "99999999-9999-9999-9999-999999999999"
+    assert pull_b.json()["records"] == []

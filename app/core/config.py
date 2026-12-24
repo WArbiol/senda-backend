@@ -1,0 +1,122 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_FALLBACK_MODELS = (
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
+
+_PLACEHOLDER_MARKERS = ("your_", "_here", "your-project-ref")
+
+
+def _is_real_secret(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    return not any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_env: Literal["development", "staging", "production"] = Field(default="development")
+    app_host: str = Field(default="127.0.0.1")
+    app_port: int = Field(default=8000)
+    cors_origins: str = Field(default="*")
+    public_base_url: str = Field(default="http://127.0.0.1:8000")
+    data_dir: str = Field(default="data")
+
+    # Gemini LLM
+    gemini_api_key: SecretStr = Field(default=SecretStr(""))
+    gemini_model: str = Field(default="gemini-3.8-flash")
+    gemini_fallback_models: list[str] = Field(default_factory=lambda: list(DEFAULT_FALLBACK_MODELS))
+    gemini_timeout_seconds: float = Field(default=17.0)
+
+    # Google Cloud TTS (Chirp 3: HD)
+    google_tts_api_key: SecretStr = Field(default=SecretStr(""))
+    google_tts_access_token: SecretStr = Field(default=SecretStr(""))
+    google_tts_endpoint: str = Field(
+        default="https://texttospeech.googleapis.com/v1/text:synthesize"
+    )
+    default_voice_es: str = Field(default="es-ES-Chirp3-HD-Aoede")
+    default_voice_en: str = Field(default="en-US-Chirp3-HD-Charon")
+
+    # Supabase
+    supabase_url: str = Field(default="")
+    supabase_anon_key: SecretStr = Field(default=SecretStr(""))
+    supabase_service_role_key: SecretStr = Field(default=SecretStr(""))
+    supabase_jwt_secret: SecretStr = Field(default=SecretStr(""))
+    supabase_audio_bucket: str = Field(default="audio-cache")
+
+    @field_validator("gemini_fallback_models", mode="before")
+    @classmethod
+    def parse_fallback_models(cls, value: object) -> list[str]:
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return list(DEFAULT_FALLBACK_MODELS)
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        if self.app_env == "development" or self.cors_origins.strip() == "*":
+            return ["*"]
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def data_path(self) -> Path:
+        return Path(self.data_dir)
+
+    @property
+    def audio_cache_dir(self) -> Path:
+        return self.data_path / "audio_cache"
+
+    @property
+    def sqlite_sync_path(self) -> Path:
+        return self.data_path / "local_sync.db"
+
+    @property
+    def is_gemini_configured(self) -> bool:
+        return _is_real_secret(self.gemini_api_key.get_secret_value())
+
+    @property
+    def is_chirp3_configured(self) -> bool:
+        return _is_real_secret(self.google_tts_api_key.get_secret_value()) or _is_real_secret(
+            self.google_tts_access_token.get_secret_value()
+        )
+
+    @property
+    def is_supabase_configured(self) -> bool:
+        return _is_real_secret(self.supabase_url) and _is_real_secret(
+            self.supabase_service_role_key.get_secret_value()
+        )
+
+    @property
+    def tts_provider_name(self) -> str:
+        return "google_chirp3" if self.is_chirp3_configured else "local_wav"
+
+    @property
+    def llm_mode_name(self) -> str:
+        return "gemini" if self.is_gemini_configured else "local_demo"
+
+    @property
+    def sync_store_name(self) -> str:
+        return "supabase" if self.is_supabase_configured else "local_sqlite"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

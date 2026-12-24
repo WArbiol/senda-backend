@@ -1,0 +1,91 @@
+from dataclasses import dataclass
+
+from fastapi import Request
+
+from app.application.gateways import AudioStorage, CardGenerator, SyncStore, TTSProvider
+from app.application.use_cases.generate_cards import EditCardsUseCase, GenerateCardsUseCase
+from app.application.use_cases.optimize_fsrs import OptimizeFSRSUseCase
+from app.application.use_cases.sync_data import SyncDataUseCase
+from app.application.use_cases.synthesize_audio import SynthesizeAudioUseCase
+from app.core.config import Settings
+from app.infrastructure.llm.gemini_card_generator import GeminiCardGenerator
+from app.infrastructure.llm.local_demo_card_generator import LocalDemoCardGenerator
+from app.infrastructure.sync.sqlite_sync_store import LocalSqliteSyncStore
+from app.infrastructure.sync.supabase_sync_store import SupabaseSyncStore
+from app.infrastructure.tts.audio_storage import LocalDiskAudioStorage, SupabaseAudioStorage
+from app.infrastructure.tts.google_chirp3_tts import GoogleChirp3TTSProvider
+from app.infrastructure.tts.local_wav_tts import LocalWavTTSProvider
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    card_generator: CardGenerator
+    tts_provider: TTSProvider
+    audio_storage: AudioStorage
+    sync_store: SyncStore
+    generate_cards_uc: GenerateCardsUseCase
+    edit_cards_uc: EditCardsUseCase
+    synthesize_audio_uc: SynthesizeAudioUseCase
+    optimize_fsrs_uc: OptimizeFSRSUseCase
+    sync_data_uc: SyncDataUseCase
+
+
+def build_container(settings: Settings) -> AppContainer:
+    if settings.is_gemini_configured:
+        card_generator: CardGenerator = GeminiCardGenerator(
+            api_key=settings.gemini_api_key.get_secret_value(),
+            model=settings.gemini_model,
+            fallback_models=settings.gemini_fallback_models,
+            timeout_seconds=settings.gemini_timeout_seconds,
+        )
+    else:
+        card_generator = LocalDemoCardGenerator()
+
+    if settings.is_chirp3_configured:
+        tts_provider: TTSProvider = GoogleChirp3TTSProvider(
+            api_key=settings.google_tts_api_key.get_secret_value(),
+            access_token=settings.google_tts_access_token.get_secret_value(),
+            endpoint=settings.google_tts_endpoint,
+        )
+    else:
+        tts_provider = LocalWavTTSProvider()
+
+    local_audio = LocalDiskAudioStorage(settings.audio_cache_dir)
+    if settings.is_supabase_configured:
+        audio_storage: AudioStorage = SupabaseAudioStorage(
+            local_cache=local_audio,
+            supabase_url=settings.supabase_url,
+            service_role_key=settings.supabase_service_role_key.get_secret_value(),
+            bucket=settings.supabase_audio_bucket,
+        )
+        sync_store: SyncStore = SupabaseSyncStore(
+            supabase_url=settings.supabase_url,
+            service_role_key=settings.supabase_service_role_key.get_secret_value(),
+        )
+    else:
+        audio_storage = local_audio
+        sync_store = LocalSqliteSyncStore(settings.sqlite_sync_path)
+
+    return AppContainer(
+        settings=settings,
+        card_generator=card_generator,
+        tts_provider=tts_provider,
+        audio_storage=audio_storage,
+        sync_store=sync_store,
+        generate_cards_uc=GenerateCardsUseCase(card_generator),
+        edit_cards_uc=EditCardsUseCase(card_generator),
+        synthesize_audio_uc=SynthesizeAudioUseCase(
+            provider=tts_provider,
+            storage=audio_storage,
+            public_base_url=settings.public_base_url,
+            default_voice_es=settings.default_voice_es,
+            default_voice_en=settings.default_voice_en,
+        ),
+        optimize_fsrs_uc=OptimizeFSRSUseCase(),
+        sync_data_uc=SyncDataUseCase(sync_store),
+    )
+
+
+def get_container(request: Request) -> AppContainer:
+    return request.app.state.container
