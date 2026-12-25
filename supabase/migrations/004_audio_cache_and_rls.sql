@@ -24,36 +24,48 @@ CREATE INDEX IF NOT EXISTS idx_audio_assets_lang_voice
 ALTER TABLE public.deck_options ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_deck_options" ON public.deck_options;
 CREATE POLICY "own_deck_options" ON public.deck_options
-  FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+  FOR ALL TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
 
 ALTER TABLE public.decks ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_decks" ON public.decks;
 CREATE POLICY "own_decks" ON public.decks
-  FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+  FOR ALL TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
 
 ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_notes" ON public.notes;
 CREATE POLICY "own_notes" ON public.notes
-  FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+  FOR ALL TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
 
 ALTER TABLE public.note_examples ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_note_examples" ON public.note_examples;
 CREATE POLICY "own_note_examples" ON public.note_examples
-  FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+  FOR ALL TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
 
 ALTER TABLE public.cards ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_cards" ON public.cards;
 CREATE POLICY "own_cards" ON public.cards
-  FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+  FOR ALL TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
 
 ALTER TABLE public.review_logs ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "own_review_logs_select" ON public.review_logs;
 CREATE POLICY "own_review_logs_select" ON public.review_logs
-  FOR SELECT USING (user_id = auth.uid());
+  FOR SELECT TO authenticated
+  USING ((select auth.uid()) = user_id);
 
 DROP POLICY IF EXISTS "own_review_logs_insert" ON public.review_logs;
 CREATE POLICY "own_review_logs_insert" ON public.review_logs
-  FOR INSERT WITH CHECK (user_id = auth.uid());
+  FOR INSERT TO authenticated
+  WITH CHECK ((select auth.uid()) = user_id);
 
 -- Global audio cache is readable by any authenticated user; writes happen via service_role backend
 ALTER TABLE public.audio_assets ENABLE ROW LEVEL SECURITY;

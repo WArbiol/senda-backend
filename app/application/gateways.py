@@ -76,11 +76,23 @@ class SyncStore(ABC):
         """Identifier of the active sync store ('local_sqlite' or 'supabase')."""
 
     @abstractmethod
-    async def push(self, user_id: str, mutations: list[SyncMutation]) -> tuple[int, int]:
+    async def push(
+        self,
+        user_id: str,
+        mutations: list[SyncMutation],
+        *,
+        access_token: str | None = None,
+    ) -> tuple[int, int]:
         """Apply mutations for user_id respecting LWW and append-only review_logs.
         Returns (applied_count, skipped_count).
         """
 
     @abstractmethod
-    async def pull(self, user_id: str, since: datetime | None = None) -> list[SyncRecord]:
+    async def pull(
+        self,
+        user_id: str,
+        since: datetime | None = None,
+        *,
+        access_token: str | None = None,
+    ) -> list[SyncRecord]:
         """Fetch all records for user_id updated strictly after `since` (or all if None)."""

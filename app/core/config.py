@@ -99,10 +99,24 @@ class Settings(BaseSettings):
         )
 
     @property
-    def is_supabase_configured(self) -> bool:
+    def is_supabase_service_role_configured(self) -> bool:
         return _is_real_secret(self.supabase_url) and _is_real_secret(
             self.supabase_service_role_key.get_secret_value()
         )
+
+    @property
+    def supabase_api_key(self) -> str:
+        anon = self.supabase_anon_key.get_secret_value().strip()
+        if _is_real_secret(anon):
+            return anon
+        service = self.supabase_service_role_key.get_secret_value().strip()
+        if _is_real_secret(service):
+            return service
+        return ""
+
+    @property
+    def is_supabase_configured(self) -> bool:
+        return _is_real_secret(self.supabase_url) and bool(self.supabase_api_key)
 
     @property
     def tts_provider_name(self) -> str:

@@ -223,3 +223,30 @@ async def test_sync_isolates_records_between_users(
     assert pull_b.status_code == 200
     assert pull_b.json()["user_id"] == "99999999-9999-9999-9999-999999999999"
     assert pull_b.json()["records"] == []
+
+
+def test_supabase_sync_store_forwards_user_jwt_and_normalizes_jsonb() -> None:
+    from app.infrastructure.sync.supabase_sync_store import (
+        SupabaseSyncStore,
+        _normalize_payload,
+    )
+
+    store = SupabaseSyncStore(
+        supabase_url="https://demo.supabase.co",
+        api_key="sb_publishable_test",
+    )
+    headers = store._headers(access_token="user-jwt-abc", prefer="resolution=merge-duplicates")
+    assert headers["apikey"] == "sb_publishable_test"
+    assert headers["Authorization"] == "Bearer user-jwt-abc"
+    assert headers["Prefer"] == "resolution=merge-duplicates"
+
+    normalized = _normalize_payload(
+        {
+            "easy_days_json": '{"1": 1.0, "6": 0.5, "7": 0.0}',
+            "notes_json": '["nota 1"]',
+            "name": "Anki FSRS",
+        }
+    )
+    assert normalized["easy_days_json"] == {"1": 1.0, "6": 0.5, "7": 0.0}
+    assert normalized["notes_json"] == ["nota 1"]
+    assert normalized["name"] == "Anki FSRS"

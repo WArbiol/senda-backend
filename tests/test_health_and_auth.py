@@ -96,3 +96,20 @@ async def test_auth_production_requires_valid_jwt(tmp_path: Path) -> None:
         )
         assert ok_resp.status_code == 200
         assert ok_resp.json()["user_id"] == user_uuid
+
+
+def test_supabase_sync_activates_with_publishable_key_only(tmp_path: Path) -> None:
+    settings = Settings(
+        app_env="production",
+        data_dir=str(tmp_path / "data"),
+        supabase_url="https://example.supabase.co",
+        supabase_anon_key="sb_publishable_demo_key_123456",
+        supabase_service_role_key="",
+        gemini_api_key="",
+        google_tts_api_key="",
+    )
+    assert settings.is_supabase_configured is True
+    assert settings.is_supabase_service_role_configured is False
+    assert settings.sync_store_name == "supabase"
+    app = create_app(settings_override=settings)
+    assert app.state.container.sync_store.store_name == "supabase"

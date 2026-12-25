@@ -1,5 +1,8 @@
+import asyncio
+from dataclasses import dataclass
 from functools import lru_cache
 
+import httpx
 import jwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -13,23 +16,26 @@ DEV_LOCAL_TOKEN = "dev-local-token"
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
+@dataclass(frozen=True)
+class AuthContext:
+    user_id: str
+    access_token: str | None = None
+
+
 @lru_cache(maxsize=4)
 def _get_jwks_client(supabase_url: str) -> PyJWKClient:
     jwks_url = f"{supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
     return PyJWKClient(jwks_url, cache_keys=True)
 
 
-def _decode_supabase_jwt(token: str, settings: Settings) -> dict[str, object]:
+def _decode_supabase_jwt_local(token: str, settings: Settings) -> dict[str, object]:
     header = jwt.get_unverified_header(token)
     alg = header.get("alg")
 
     if alg == "HS256":
         secret = settings.supabase_jwt_secret.get_secret_value().strip()
         if not secret:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="JWT secret not configured.",
-            )
+            raise jwt.InvalidTokenError("HS256 JWT secret not configured locally.")
         return dict(
             jwt.decode(
                 token,
@@ -56,16 +62,36 @@ def _decode_supabase_jwt(token: str, settings: Settings) -> dict[str, object]:
     raise jwt.InvalidTokenError(f"Unsupported or unconfigured JWT algorithm: {alg}")
 
 
-async def get_current_user_id(
+async def _verify_via_supabase_auth_api(token: str, settings: Settings) -> str | None:
+    if not settings.is_supabase_configured:
+        return None
+    url = f"{settings.supabase_url.rstrip('/')}/auth/v1/user"
+    headers = {
+        "apikey": settings.supabase_api_key,
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        uid = data.get("id")
+        return uid.strip() if isinstance(uid, str) and uid.strip() else None
+    except httpx.HTTPError:
+        return None
+
+
+async def get_auth_context(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-) -> str:
+) -> AuthContext:
     settings: Settings = request.app.state.container.settings
     is_dev = settings.app_env == "development"
 
     if credentials is None or not credentials.credentials.strip():
         if is_dev:
-            return DEV_LOCAL_USER_ID
+            return AuthContext(user_id=DEV_LOCAL_USER_ID, access_token=None)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing Authorization Bearer token.",
@@ -74,40 +100,39 @@ async def get_current_user_id(
     token = credentials.credentials.strip()
 
     if is_dev and token == DEV_LOCAL_TOKEN:
-        return DEV_LOCAL_USER_ID
+        return AuthContext(user_id=DEV_LOCAL_USER_ID, access_token=None)
 
     try:
-        payload = _decode_supabase_jwt(token, settings)
-    except HTTPException:
-        if is_dev:
-            try:
-                payload = dict(jwt.decode(token, options={"verify_signature": False}))
-            except jwt.PyJWTError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail=f"Invalid authentication token: {exc}",
-                ) from exc
-        else:
-            raise
-    except jwt.PyJWTError as exc:
-        if is_dev:
-            try:
-                payload = dict(jwt.decode(token, options={"verify_signature": False}))
-            except jwt.PyJWTError:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail=f"Invalid authentication token: {exc}",
-                ) from exc
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid authentication token: {exc}",
-            ) from exc
-
-    user_id = payload.get("sub")
-    if not isinstance(user_id, str) or not user_id.strip():
+        payload = await asyncio.to_thread(_decode_supabase_jwt_local, token, settings)
+        user_id = payload.get("sub")
+        if isinstance(user_id, str) and user_id.strip():
+            return AuthContext(user_id=user_id.strip(), access_token=token)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing 'sub' claim.",
         )
-    return user_id.strip()
+    except HTTPException:
+        raise
+    except jwt.PyJWTError as exc:
+        verified_uid = await _verify_via_supabase_auth_api(token, settings)
+        if verified_uid:
+            return AuthContext(user_id=verified_uid, access_token=token)
+
+        if is_dev:
+            try:
+                payload = dict(jwt.decode(token, options={"verify_signature": False}))
+                uid = payload.get("sub")
+                if isinstance(uid, str) and uid.strip():
+                    return AuthContext(user_id=uid.strip(), access_token=token)
+            except jwt.PyJWTError:
+                pass
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid authentication token: {exc}",
+        ) from exc
+
+
+async def get_current_user_id(
+    auth: AuthContext = Depends(get_auth_context),
+) -> str:
+    return auth.user_id

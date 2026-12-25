@@ -1,5 +1,7 @@
+import json
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 
@@ -18,23 +20,56 @@ _TABLE_BY_ENTITY: dict[SyncEntityType, str] = {
     "review_log": "review_logs",
 }
 
+# Foreign-key dependency order so parent rows always land before children
+_ENTITY_ORDER: dict[SyncEntityType, int] = {
+    "deck_options": 0,
+    "deck": 1,
+    "note": 2,
+    "note_example": 3,
+    "card": 4,
+    "review_log": 5,
+}
+
+_JSONB_FIELDS = frozenset(
+    {"notes_json", "tags_json", "easy_days_json", "fsrs_parameters_json"}
+)
+
 
 def _iso_utc(dt: datetime) -> str:
     aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     return aware.isoformat()
 
 
+def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in _JSONB_FIELDS and isinstance(value, str):
+            try:
+                cleaned[key] = json.loads(value)
+            except json.JSONDecodeError:
+                cleaned[key] = value
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
 class SupabaseSyncStore(SyncStore):
-    """PostgREST sync store for Supabase Postgres with LWW and append-only logs."""
+    """PostgREST sync store for Supabase Postgres with LWW and append-only logs.
+
+    Forwards the authenticated user's Bearer JWT when present so Postgres RLS
+    enforces strict per-user isolation without requiring a service_role key.
+    """
 
     def __init__(
         self,
         *,
         supabase_url: str,
-        service_role_key: str,
+        api_key: str,
+        service_role_key: str = "",
         timeout_seconds: float = 15.0,
     ) -> None:
         self._rest_url = f"{supabase_url.rstrip('/')}/rest/v1"
+        self._api_key = api_key
         self._service_role_key = service_role_key
         self._timeout = timeout_seconds
 
@@ -42,22 +77,36 @@ class SupabaseSyncStore(SyncStore):
     def store_name(self) -> str:
         return "supabase"
 
-    def _headers(self, prefer: str | None = None) -> dict[str, str]:
+    def _headers(
+        self,
+        *,
+        access_token: str | None = None,
+        prefer: str | None = None,
+    ) -> dict[str, str]:
+        bearer = access_token or self._service_role_key or self._api_key
+        apikey = self._api_key or self._service_role_key
         headers = {
-            "apikey": self._service_role_key,
-            "Authorization": f"Bearer {self._service_role_key}",
+            "apikey": apikey,
+            "Authorization": f"Bearer {bearer}",
             "Content-Type": "application/json",
         }
         if prefer:
             headers["Prefer"] = prefer
         return headers
 
-    async def push(self, user_id: str, mutations: list[SyncMutation]) -> tuple[int, int]:
+    async def push(
+        self,
+        user_id: str,
+        mutations: list[SyncMutation],
+        *,
+        access_token: str | None = None,
+    ) -> tuple[int, int]:
         applied = 0
         skipped = 0
+        ordered = sorted(mutations, key=lambda m: (_ENTITY_ORDER[m.entity_type], m.updated_at))
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                for mut in mutations:
+                for mut in ordered:
                     table = _TABLE_BY_ENTITY[mut.entity_type]
                     existing_resp = await client.get(
                         f"{self._rest_url}/{table}",
@@ -66,16 +115,17 @@ class SupabaseSyncStore(SyncStore):
                             "user_id": f"eq.{user_id}",
                             "select": "id,updated_at",
                         },
-                        headers=self._headers(),
+                        headers=self._headers(access_token=access_token),
                     )
                     existing_rows = existing_resp.json() if existing_resp.status_code == 200 else []
+                    normalized = _normalize_payload(mut.payload)
 
                     if mut.entity_type == "review_log":
                         if existing_rows:
                             skipped += 1
                             continue
                         row = {
-                            **mut.payload,
+                            **normalized,
                             "id": mut.entity_id,
                             "user_id": user_id,
                             "updated_at": _iso_utc(mut.updated_at),
@@ -83,11 +133,19 @@ class SupabaseSyncStore(SyncStore):
                         resp = await client.post(
                             f"{self._rest_url}/{table}",
                             json=row,
-                            headers=self._headers("resolution=ignore-duplicates"),
+                            headers=self._headers(
+                                access_token=access_token,
+                                prefer="resolution=ignore-duplicates",
+                            ),
                         )
                         if resp.status_code < 300:
                             applied += 1
                         else:
+                            logger.warning(
+                                "Supabase review_log push failed for %s: %s",
+                                mut.entity_id,
+                                resp.text,
+                            )
                             skipped += 1
                         continue
 
@@ -109,18 +167,34 @@ class SupabaseSyncStore(SyncStore):
                         if mut.deleted_at is not None
                         else (_iso_utc(mut.updated_at) if mut.operation == "delete" else None)
                     )
-                    row = {
-                        **mut.payload,
-                        "id": mut.entity_id,
-                        "user_id": user_id,
-                        "updated_at": _iso_utc(mut.updated_at),
-                        "deleted_at": deleted_at,
-                    }
-                    resp = await client.post(
-                        f"{self._rest_url}/{table}",
-                        json=row,
-                        headers=self._headers("resolution=merge-duplicates"),
-                    )
+
+                    if mut.operation == "delete" and existing_rows:
+                        resp = await client.patch(
+                            f"{self._rest_url}/{table}",
+                            params={"id": f"eq.{mut.entity_id}", "user_id": f"eq.{user_id}"},
+                            json={
+                                "updated_at": _iso_utc(mut.updated_at),
+                                "deleted_at": deleted_at,
+                            },
+                            headers=self._headers(access_token=access_token),
+                        )
+                    else:
+                        row = {
+                            **normalized,
+                            "id": mut.entity_id,
+                            "user_id": user_id,
+                            "updated_at": _iso_utc(mut.updated_at),
+                            "deleted_at": deleted_at,
+                        }
+                        resp = await client.post(
+                            f"{self._rest_url}/{table}",
+                            json=row,
+                            headers=self._headers(
+                                access_token=access_token,
+                                prefer="resolution=merge-duplicates",
+                            ),
+                        )
+
                     if resp.status_code < 300:
                         applied += 1
                     else:
@@ -133,7 +207,13 @@ class SupabaseSyncStore(SyncStore):
 
         return applied, skipped
 
-    async def pull(self, user_id: str, since: datetime | None = None) -> list[SyncRecord]:
+    async def pull(
+        self,
+        user_id: str,
+        since: datetime | None = None,
+        *,
+        access_token: str | None = None,
+    ) -> list[SyncRecord]:
         records: list[SyncRecord] = []
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
@@ -148,7 +228,7 @@ class SupabaseSyncStore(SyncStore):
                     resp = await client.get(
                         f"{self._rest_url}/{table}",
                         params=params,
-                        headers=self._headers(),
+                        headers=self._headers(access_token=access_token),
                     )
                     if resp.status_code != 200:
                         continue
@@ -173,5 +253,5 @@ class SupabaseSyncStore(SyncStore):
         except httpx.HTTPError as exc:
             raise SyncError(f"Erro ao puxar deltas do Supabase: {exc}") from exc
 
-        records.sort(key=lambda r: r.updated_at)
+        records.sort(key=lambda r: (_ENTITY_ORDER[r.entity_type], r.updated_at))
         return records

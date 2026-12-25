@@ -52,19 +52,23 @@ def build_container(settings: Settings) -> AppContainer:
         tts_provider = LocalWavTTSProvider()
 
     local_audio = LocalDiskAudioStorage(settings.audio_cache_dir)
-    if settings.is_supabase_configured:
+    if settings.is_supabase_service_role_configured:
         audio_storage: AudioStorage = SupabaseAudioStorage(
             local_cache=local_audio,
             supabase_url=settings.supabase_url,
             service_role_key=settings.supabase_service_role_key.get_secret_value(),
             bucket=settings.supabase_audio_bucket,
         )
+    else:
+        audio_storage = local_audio
+
+    if settings.is_supabase_configured:
         sync_store: SyncStore = SupabaseSyncStore(
             supabase_url=settings.supabase_url,
+            api_key=settings.supabase_api_key,
             service_role_key=settings.supabase_service_role_key.get_secret_value(),
         )
     else:
-        audio_storage = local_audio
         sync_store = LocalSqliteSyncStore(settings.sqlite_sync_path)
 
     return AppContainer(

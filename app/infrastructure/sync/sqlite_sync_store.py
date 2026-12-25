@@ -177,8 +177,22 @@ class LocalSqliteSyncStore(SyncStore):
             )
         return records
 
-    async def push(self, user_id: str, mutations: list[SyncMutation]) -> tuple[int, int]:
+    async def push(
+        self,
+        user_id: str,
+        mutations: list[SyncMutation],
+        *,
+        access_token: str | None = None,
+    ) -> tuple[int, int]:
+        _ = access_token
         return await asyncio.to_thread(self._push_sync, user_id, mutations)
 
-    async def pull(self, user_id: str, since: datetime | None = None) -> list[SyncRecord]:
+    async def pull(
+        self,
+        user_id: str,
+        since: datetime | None = None,
+        *,
+        access_token: str | None = None,
+    ) -> list[SyncRecord]:
+        _ = access_token
         return await asyncio.to_thread(self._pull_sync, user_id, since)
