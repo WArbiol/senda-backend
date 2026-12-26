@@ -133,3 +133,22 @@ async def test_google_chirp3_tts_provider_sends_expected_rest_payload() -> None:
     assert "text:synthesize" in str(captured["url"])
     assert '"es-ES-Chirp3-HD-Aoede"' in str(captured["json"])
     assert '"MP3"' in str(captured["json"])
+
+
+@pytest.mark.asyncio
+async def test_audio_synthesize_resolves_multilanguage_chirp3_voices(client: AsyncClient) -> None:
+    fr_resp = await client.post(
+        "/api/v1/audio/synthesize",
+        json={"text": "Bonjour tout le monde.", "language_code": "fr-FR"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert fr_resp.status_code == 200
+    assert fr_resp.json()["voice_name"] == "fr-FR-Chirp3-HD-Aoede"
+
+    ja_resp = await client.post(
+        "/api/v1/audio/synthesize",
+        json={"text": "ありがとうございます。", "language_code": "ja-JP"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert ja_resp.status_code == 200
+    assert ja_resp.json()["voice_name"] == "ja-JP-Chirp3-HD-Aoede"

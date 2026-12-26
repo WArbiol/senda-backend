@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -15,7 +15,7 @@ from app.application.prompts import (
     build_generation_instruction,
 )
 from app.core.config import DEFAULT_FALLBACK_MODELS
-from app.domain.cards import Flashcard, GenerationResult
+from app.domain.cards import CardStyle, Flashcard, GenerationResult
 from app.domain.exceptions import CardGenerationError, QuotaExceededError
 
 logger = logging.getLogger(__name__)
@@ -106,9 +106,18 @@ class GeminiCardGenerator(CardGenerator):
         text: str = "",
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
-        forced_language: Literal["es", "en"] | None = None,
+        forced_language: str | None = None,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
-        contents: list[Any] = [build_generation_instruction(text, forced_language=forced_language)]
+        contents: list[Any] = [
+            build_generation_instruction(
+                text,
+                forced_language=forced_language,
+                source_language=source_language,
+                card_style=card_style,
+            )
+        ]
         if image_bytes:
             contents.append(
                 types.Part.from_bytes(
@@ -121,15 +130,23 @@ class GeminiCardGenerator(CardGenerator):
     async def edit(
         self,
         current_cards: list[Flashcard],
-        language: Literal["es", "en"],
+        language: str,
         instruction: str,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
         serialized = json.dumps(
             [card.model_dump(mode="json") for card in current_cards],
             ensure_ascii=False,
             indent=2,
         )
-        prompt = build_edit_instruction(serialized, language=language, instruction=instruction)
+        prompt = build_edit_instruction(
+            serialized,
+            language=language,
+            instruction=instruction,
+            source_language=source_language,
+            card_style=card_style,
+        )
         return await self._call_structured([prompt])
 
     async def _execute_generate_content(

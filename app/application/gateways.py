@@ -1,9 +1,8 @@
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Literal
 
 from app.domain.audio import SynthesizedAudio
-from app.domain.cards import Flashcard, GenerationResult
+from app.domain.cards import CardStyle, Flashcard, GenerationResult
 from app.domain.sync import SyncMutation, SyncRecord
 
 
@@ -19,7 +18,9 @@ class CardGenerator(ABC):
         text: str = "",
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
-        forced_language: Literal["es", "en"] | None = None,
+        forced_language: str | None = None,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
         """Generate structured flashcards from raw text and/or image."""
 
@@ -27,8 +28,10 @@ class CardGenerator(ABC):
     async def edit(
         self,
         current_cards: list[Flashcard],
-        language: Literal["es", "en"],
+        language: str,
         instruction: str,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
         """Apply conversational edits to existing draft cards."""
 

@@ -1,8 +1,8 @@
 import re
-from typing import Literal
 
 from app.application.gateways import CardGenerator
-from app.domain.cards import ExamplePair, Flashcard, GenerationResult
+from app.domain.cards import CardStyle, ExamplePair, Flashcard, GenerationResult
+from app.domain.languages import normalize_lang_code
 
 _WHATSAPP_BRACKET_RE = re.compile(
     r"^\[\d{1,2}:\d{2}(?::\d{2})?,\s*\d{1,2}/\d{1,2}/\d{2,4}\]\s*[^:]+:\s*"
@@ -247,29 +247,96 @@ def _strip_whatsapp_prefix(line: str) -> str:
     return cleaned.strip()
 
 
-def _detect_language(text: str, forced_language: Literal["es", "en"] | None) -> Literal["es", "en"]:
-    if forced_language in ("es", "en"):
-        return forced_language
+_FRENCH_HINTS = {
+    "bonjour",
+    "merci",
+    "avec",
+    "pour",
+    "dans",
+    "mais",
+    "très",
+    "toujours",
+    "maison",
+    "travail",
+    "aujourd'hui",
+    "demain",
+    "français",
+}
+_GERMAN_HINTS = {
+    "und",
+    "nicht",
+    "ich",
+    "wir",
+    "haben",
+    "sein",
+    "danke",
+    "bitte",
+    "arbeit",
+    "deutsch",
+    "heute",
+    "morgen",
+    "zeit",
+}
+_ITALIAN_HINTS = {
+    "ciao",
+    "grazie",
+    "perché",
+    "sempre",
+    "molto",
+    "lavoro",
+    "domani",
+    "oggi",
+    "italiano",
+    "buongiorno",
+}
+
+
+def _detect_language(text: str, forced_language: str | None) -> str:
+    norm_forced = normalize_lang_code(forced_language)
+    if norm_forced:
+        return norm_forced
+
+    # Non-Latin script detection first
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "ko"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    if re.search(r"[\u0400-\u04ff]", text):
+        return "ru"
+    if re.search(r"[\u0600-\u06ff]", text):
+        return "ar"
 
     lowered = text.lower()
-    es_score = 0
-    en_score = 0
+    scores = {"es": 0, "en": 0, "fr": 0, "de": 0, "it": 0}
 
     if any(ch in lowered for ch in "¿¡ñ"):
-        es_score += 4
+        scores["es"] += 4
+    if any(ch in lowered for ch in "ßäöü"):
+        scores["de"] += 4
+    if any(ch in lowered for ch in "œçêèàù"):
+        scores["fr"] += 3
 
-    tokens = re.findall(r"[a-zA-Záéíóúüñ]+", lowered)
+    tokens = re.findall(r"[a-zA-ZÀ-ÿß]+", lowered)
     for tok in tokens:
         if tok in _SPANISH_HINTS:
-            es_score += 2
+            scores["es"] += 2
         if tok in _ENGLISH_HINTS:
-            en_score += 2
+            scores["en"] += 2
+        if tok in _FRENCH_HINTS:
+            scores["fr"] += 3
+        if tok in _GERMAN_HINTS:
+            scores["de"] += 3
+        if tok in _ITALIAN_HINTS:
+            scores["it"] += 3
         if tok.endswith(("ción", "sión", "mente", "dad", "ando", "iendo")):
-            es_score += 1
+            scores["es"] += 1
         if tok.endswith(("ing", "tion", "ed", "ly", "ness")):
-            en_score += 1
+            scores["en"] += 1
 
-    return "es" if es_score > en_score else "en"
+    best_lang = max(scores, key=lambda k: scores[k])
+    return best_lang if scores[best_lang] > 0 else "en"
 
 
 def _is_sentence(line: str) -> bool:
@@ -305,7 +372,7 @@ def _normalize_lookup_key(raw: str) -> str:
 
 def _build_generic_examples(
     word: str,
-    lang: Literal["es", "en"],
+    lang: str,
     user_example: str | None = None,
 ) -> list[ExamplePair]:
     base = re.split(r"[/,]", word)[0].strip()
@@ -334,6 +401,52 @@ def _build_generic_examples(
                 translation=f"Que boa expressão é '{lower}' neste contexto!",
             ),
         ]
+    elif lang == "fr":
+        generated = [
+            ExamplePair(
+                target=f"J'ai entendu le mot « {lower} » dans une conversation aujourd'hui.",
+                translation=f"Ouvi a palavra '{lower}' em uma conversa hoje.",
+            ),
+            ExamplePair(
+                target=f"Comment utiliserais-tu « {lower} » dans une phrase simple ?",
+                translation=f"Como você usaria '{lower}' em uma frase simples?",
+            ),
+            ExamplePair(
+                target=f"Elle a noté « {lower} » dans son carnet pour le réviser demain.",
+                translation=f"Ela anotou '{lower}' no caderno para revisar amanhã.",
+            ),
+            ExamplePair(
+                target=f"Avec un peu de pratique, « {lower} » devient très naturel.",
+                translation=f"Com um pouco de prática, '{lower}' fica bem natural.",
+            ),
+            ExamplePair(
+                target=f"Cette phrase emploie « {lower} » dans un contexte courant.",
+                translation=f"Essa frase usa '{lower}' em um contexto comum.",
+            ),
+        ]
+    elif lang == "ja":
+        generated = [
+            ExamplePair(
+                target=f"今日の会話で「{base}」という言葉を聞きました。",
+                translation=f"Ouvi a palavra '{base}' na conversa de hoje.",
+            ),
+            ExamplePair(
+                target=f"「{base}」を使って短い文を作ってみましょう。",
+                translation=f"Vamos tentar criar uma frase curta usando '{base}'.",
+            ),
+            ExamplePair(
+                target=f"忘れないように「{base}」をノートに書きました。",
+                translation=f"Anotei '{base}' no caderno para não esquecer.",
+            ),
+            ExamplePair(
+                target=f"毎日少しずつ練習すると「{base}」が自然に使えるようになります。",
+                translation=f"Praticando um pouco todo dia, '{base}' sai naturalmente.",
+            ),
+            ExamplePair(
+                target=f"この場面では「{base}」を使うのが自然です。",
+                translation=f"Nesta situação, é natural usar '{base}'.",
+            ),
+        ]
     else:
         generated = [
             ExamplePair(
@@ -360,7 +473,7 @@ def _build_generic_examples(
 
     if user_example:
         sentence = user_example.strip()
-        if sentence and sentence[-1] not in ".!?":
+        if sentence and sentence[-1] not in ".!?。":
             sentence = f"{sentence}."
         first_translation = (
             f"Exemplo original do usuário usando '{lower}'."
@@ -372,12 +485,43 @@ def _build_generic_examples(
     return generated[:5]
 
 
+def _apply_style_to_card(
+    card: Flashcard,
+    *,
+    lang: str,
+    source_language: str,
+    card_style: CardStyle,
+) -> Flashcard:
+    is_monolingual = card_style == "monolingual" or (lang == source_language)
+    base_word = re.split(r"[/,]", card.word[0])[0].strip()
+
+    if card_style == "cloze":
+        first_sentence = card.examples[0].target
+        pattern = re.compile(re.escape(base_word), re.IGNORECASE)
+        if pattern.search(first_sentence):
+            cloze_front = pattern.sub(lambda m: f"[{m.group(0)}]", first_sentence, count=1)
+        else:
+            cloze_front = f"{first_sentence} [{base_word}]"
+        extra_lines = list(card.word)
+        if card.front not in extra_lines:
+            extra_lines.insert(1, card.front)
+        return card.model_copy(update={"front": cloze_front, "word": extra_lines})
+
+    if is_monolingual:
+        mono_front = f"Expression meaning: {card.word[0].lower()} (in context)"
+        return card.model_copy(update={"front": mono_front})
+
+    return card
+
+
 def _build_card_for_item(
     headword: str,
-    lang: Literal["es", "en"],
+    lang: str,
     front_hint: str | None = None,
     user_example: str | None = None,
     question: str | None = None,
+    source_language: str = "pt",
+    card_style: CardStyle = "standard",
 ) -> Flashcard:
     key = _normalize_lookup_key(headword)
     curated = _CURATED_CARDS.get(key)
@@ -386,7 +530,7 @@ def _build_card_for_item(
         examples = [ExamplePair(target=t, translation=tr) for t, tr in examples_raw]
         if user_example:
             sent = user_example.strip()
-            if sent and sent[-1] not in ".!?":
+            if sent and sent[-1] not in ".!?。":
                 sent = f"{sent}."
             if sent.lower() != examples[0].target.lower():
                 examples[0] = ExamplePair(target=sent, translation=examples[0].translation)
@@ -399,14 +543,24 @@ def _build_card_for_item(
 
         front = str(curated["front"])
         note = curated["note"]
-        return Flashcard(
+        base_card = Flashcard(
             front=front,
             word=word_lines,
             examples=examples,
             adjustment_note=str(note) if note else None,
         )
+        return _apply_style_to_card(
+            base_card,
+            lang=lang,
+            source_language=source_language,
+            card_style=card_style,
+        )
 
-    display_word = " / ".join(p.strip().capitalize() for p in headword.split("/") if p.strip())
+    display_word = (
+        headword.strip()
+        if lang in ("ja", "ko", "zh", "ar")
+        else " / ".join(p.strip().capitalize() for p in headword.split("/") if p.strip())
+    )
     front = (
         front_hint.strip().capitalize()
         if front_hint and front_hint.strip()
@@ -417,13 +571,19 @@ def _build_card_for_item(
         word_lines.append("Nota: verifique a nuance explicada acima")
 
     examples = _build_generic_examples(display_word, lang=lang, user_example=user_example)
-    return Flashcard(
+    base_card = Flashcard(
         front=front,
         word=word_lines,
         examples=examples,
         adjustment_note="Gerado em modo local demo (configure GEMINI_API_KEY para IA Gemini)."
         if not front_hint
         else None,
+    )
+    return _apply_style_to_card(
+        base_card,
+        lang=lang,
+        source_language=source_language,
+        card_style=card_style,
     )
 
 
@@ -439,14 +599,22 @@ class LocalDemoCardGenerator(CardGenerator):
         text: str = "",
         image_bytes: bytes | None = None,
         image_mime_type: str | None = None,
-        forced_language: Literal["es", "en"] | None = None,
+        forced_language: str | None = None,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
         cleaned_text = text.strip()
+        norm_source = normalize_lang_code(source_language) or "pt"
         lang = _detect_language(cleaned_text, forced_language)
 
         if not cleaned_text and image_bytes:
             demo_word = "Vacantes" if lang == "es" else "Stubble"
-            card = _build_card_for_item(demo_word, lang=lang)
+            card = _build_card_for_item(
+                demo_word,
+                lang=lang,
+                source_language=norm_source,
+                card_style=card_style,
+            )
             return GenerationResult(
                 language=lang,
                 cards=[card],
@@ -476,7 +644,13 @@ class LocalDemoCardGenerator(CardGenerator):
                     front_hint = parts[0] or None
                     target_word = parts[1]
                     cards.append(
-                        _build_card_for_item(target_word, lang=lang, front_hint=front_hint)
+                        _build_card_for_item(
+                            target_word,
+                            lang=lang,
+                            front_hint=front_hint,
+                            source_language=norm_source,
+                            card_style=card_style,
+                        )
                     )
                     idx += 1
                     continue
@@ -514,6 +688,8 @@ class LocalDemoCardGenerator(CardGenerator):
                     lang=lang,
                     user_example=user_example,
                     question=question,
+                    source_language=norm_source,
+                    card_style=card_style,
                 )
             )
             idx += 1
@@ -527,8 +703,10 @@ class LocalDemoCardGenerator(CardGenerator):
     async def edit(
         self,
         current_cards: list[Flashcard],
-        language: Literal["es", "en"],
+        language: str,
         instruction: str,
+        source_language: str = "pt",
+        card_style: CardStyle = "standard",
     ) -> GenerationResult:
         updated = [card.model_copy(deep=True) for card in current_cards]
         inst_low = instruction.lower()

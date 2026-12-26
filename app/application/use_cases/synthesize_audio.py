@@ -9,6 +9,7 @@ from app.domain.audio import (
     AudioSynthesizeResponse,
 )
 from app.domain.exceptions import AudioNotFoundError
+from app.domain.languages import resolve_default_chirp_voice
 
 
 def normalize_tts_text(text: str) -> str:
@@ -23,9 +24,11 @@ def resolve_voice_name(
 ) -> str:
     if voice_name and voice_name.strip():
         return voice_name.strip()
-    if language_code.lower().startswith("es"):
-        return default_voice_es
-    return default_voice_en
+    return resolve_default_chirp_voice(
+        language_code,
+        default_voice_es=default_voice_es,
+        default_voice_en=default_voice_en,
+    )
 
 
 def compute_audio_hash(

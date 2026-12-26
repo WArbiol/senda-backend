@@ -72,6 +72,8 @@ class GenerateCardsUseCase:
             image_bytes=image_bytes,
             image_mime_type=request.image_mime_type,
             forced_language=request.forced_language,
+            source_language=request.source_language,
+            card_style=request.card_style,
         )
         duplicates = find_duplicate_indices(result.cards, request.existing_words)
         return CardGenerateResponse(
@@ -92,6 +94,8 @@ class EditCardsUseCase:
             current_cards=request.cards,
             language=request.language,
             instruction=request.instruction,
+            source_language=request.source_language,
+            card_style=request.card_style,
         )
         return CardEditResponse(
             language=result.language,

@@ -2,10 +2,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+CardStyle = Literal["standard", "cloze", "monolingual"]
+
 
 class ExamplePair(BaseModel):
-    target: str = Field(description="Natural sentence in Spanish or English.")
-    translation: str = Field(description="Natural Brazilian Portuguese translation.")
+    target: str = Field(description="Natural sentence in the target language.")
+    translation: str = Field(
+        description=(
+            "Natural translation in the source language "
+            "(or short explanation in monolingual mode)."
+        )
+    )
 
     @field_validator("target", "translation")
     @classmethod
@@ -18,16 +25,22 @@ class ExamplePair(BaseModel):
 
 class Flashcard(BaseModel):
     front: str = Field(
-        description="Portuguese translation matching the contextual meaning, capitalized."
+        description=(
+            "Front prompt: contextual translation in source language, target-language definition "
+            "(monolingual), or contextual cloze sentence with [target] (cloze mode)."
+        )
     )
     word: list[str] = Field(
         min_length=1,
-        description="First item is the studied word; optional short extra lines follow.",
+        description=(
+            "First item is the studied word; optional short extra lines "
+            "(pronunciation, nuances) follow."
+        ),
     )
     examples: list[ExamplePair] = Field(
         min_length=5,
         max_length=5,
-        description="Exactly 5 natural examples in target language with PT-BR translations.",
+        description="Exactly 5 natural examples in target language with translations.",
     )
     adjustment_note: str | None = Field(
         default=None,
@@ -55,8 +68,13 @@ class Flashcard(BaseModel):
 
 
 class GenerationResult(BaseModel):
-    language: Literal["es", "en", "ambiguous"] = Field(
-        description="Detected target language: 'es', 'en', or 'ambiguous' when unclear."
+    language: str = Field(
+        min_length=2,
+        max_length=16,
+        description=(
+            "Detected target language ISO 639-1 code (e.g. 'en', 'es', 'fr', 'de', 'ja', 'pt'), "
+            "'general', or 'ambiguous' when genuinely unclear."
+        ),
     )
     cards: list[Flashcard] = Field(
         default_factory=list,
@@ -76,8 +94,28 @@ class CardGenerateRequest(BaseModel):
     image_mime_type: str | None = Field(
         default=None, description="MIME type for image_base64 (e.g., image/jpeg, image/png)."
     )
-    forced_language: Literal["es", "en"] | None = Field(
-        default=None, description="Optional explicit target language override."
+    forced_language: str | None = Field(
+        default=None,
+        max_length=16,
+        description=(
+            "Optional explicit target language ISO code override "
+            "(e.g. 'en', 'es', 'fr', 'ja')."
+        ),
+    )
+    source_language: str = Field(
+        default="pt",
+        max_length=16,
+        description=(
+            "User's base/source language ISO code (default 'pt'). "
+            "Equal to target for monolingual."
+        ),
+    )
+    card_style: CardStyle = Field(
+        default="standard",
+        description=(
+            "Card format: 'standard' (translation), 'cloze' (fill-in-the-blank), "
+            "or 'monolingual'."
+        ),
     )
     existing_words: list[str] = Field(
         default_factory=list,
@@ -95,7 +133,9 @@ class CardGenerateResponse(GenerationResult):
 
 class CardEditRequest(BaseModel):
     cards: list[Flashcard] = Field(min_length=1)
-    language: Literal["es", "en"]
+    language: str = Field(min_length=2, max_length=16)
+    source_language: str = Field(default="pt", max_length=16)
+    card_style: CardStyle = Field(default="standard")
     instruction: str = Field(min_length=1)
 
 

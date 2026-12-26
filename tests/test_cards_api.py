@@ -203,3 +203,59 @@ async def test_gemini_card_generator_raises_quota_error_when_all_429() -> None:
 
     with pytest.raises(QuotaExceededError):
         await generator.generate(text="stubble")
+
+
+@pytest.mark.asyncio
+async def test_generate_cards_supports_multilanguage_cloze_and_monolingual(
+    client: AsyncClient,
+) -> None:
+    # 1. French auto-detection / forced language
+    fr_resp = await client.post(
+        "/api/v1/cards/generate",
+        json={"text": "bonjour\nmerci", "forced_language": "fr", "source_language": "pt"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert fr_resp.status_code == 200
+    fr_body = fr_resp.json()
+    assert fr_body["language"] == "fr"
+    assert len(fr_body["cards"]) == 2
+    assert len(fr_body["cards"][0]["examples"]) == 5
+
+    # 2. Japanese non-Latin auto-detection
+    ja_resp = await client.post(
+        "/api/v1/cards/generate",
+        json={"text": "ありがとう"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert ja_resp.status_code == 200
+    assert ja_resp.json()["language"] == "ja"
+
+    # 3. Cloze deletion style wraps target in [...]
+    cloze_resp = await client.post(
+        "/api/v1/cards/generate",
+        json={
+            "text": "stubble",
+            "forced_language": "en",
+            "source_language": "pt",
+            "card_style": "cloze",
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert cloze_resp.status_code == 200
+    cloze_card = cloze_resp.json()["cards"][0]
+    assert "[stubble]" in cloze_card["front"].lower()
+
+    # 4. Monolingual EN -> EN
+    mono_resp = await client.post(
+        "/api/v1/cards/generate",
+        json={
+            "text": "stubble",
+            "forced_language": "en",
+            "source_language": "en",
+            "card_style": "monolingual",
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert mono_resp.status_code == 200
+    assert mono_resp.json()["language"] == "en"
+    assert "expression meaning" in mono_resp.json()["cards"][0]["front"].lower()
