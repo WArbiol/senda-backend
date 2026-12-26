@@ -211,6 +211,57 @@ class SupabaseSyncStore(SyncStore):
 
         return applied, skipped
 
+    async def bulk_insert_tables(
+        self,
+        user_id: str,
+        tables: list[tuple[str, list[dict[str, Any]]]],
+        *,
+        access_token: str | None = None,
+        chunk_size: int = 200,
+    ) -> dict[str, int]:
+        """Fast bulk insert/upsert into Supabase PostgREST respecting user RLS."""
+        counts: dict[str, int] = {}
+        try:
+            async with httpx.AsyncClient(timeout=max(self._timeout, 30.0)) as client:
+                for table, rows in tables:
+                    inserted = 0
+                    if not rows:
+                        counts[table] = 0
+                        continue
+                    prefer = (
+                        "resolution=ignore-duplicates"
+                        if table == "review_logs"
+                        else "resolution=merge-duplicates"
+                    )
+                    for i in range(0, len(rows), chunk_size):
+                        batch = [
+                            {**_normalize_payload(r), "user_id": user_id}
+                            for r in rows[i : i + chunk_size]
+                        ]
+                        resp = await client.post(
+                            f"{self._rest_url}/{table}",
+                            json=batch,
+                            headers=self._headers(
+                                access_token=access_token,
+                                prefer=prefer,
+                            ),
+                        )
+                        if resp.status_code in (401, 403):
+                            raise SyncError(
+                                "Sessão expirada ou sem permissão no Supabase "
+                                f"(HTTP {resp.status_code})."
+                            )
+                        if resp.status_code >= 300:
+                            raise SyncError(
+                                f"Falha ao importar tabela {table} no Supabase "
+                                f"(HTTP {resp.status_code}): {resp.text[:250]}"
+                            )
+                        inserted += len(batch)
+                    counts[table] = inserted
+        except httpx.HTTPError as exc:
+            raise SyncError(f"Erro de conexão ao importar para Supabase: {exc}") from exc
+        return counts
+
     async def pull(
         self,
         user_id: str,
@@ -219,52 +270,72 @@ class SupabaseSyncStore(SyncStore):
         access_token: str | None = None,
     ) -> list[SyncRecord]:
         records: list[SyncRecord] = []
+        page_size = 1000
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=max(self._timeout, 25.0)) as client:
                 for entity_type, table in _TABLE_BY_ENTITY.items():
-                    params: dict[str, str] = {
-                        "user_id": f"eq.{user_id}",
-                        "order": "updated_at.asc",
-                    }
-                    if since is not None:
-                        params["updated_at"] = f"gt.{_iso_utc(since)}"
+                    offset = 0
+                    while True:
+                        params: dict[str, str] = {
+                            "user_id": f"eq.{user_id}",
+                            "order": "updated_at.asc,id.asc",
+                        }
+                        if since is not None:
+                            params["updated_at"] = f"gt.{_iso_utc(since)}"
 
-                    resp = await client.get(
-                        f"{self._rest_url}/{table}",
-                        params=params,
-                        headers=self._headers(access_token=access_token),
-                    )
-                    if resp.status_code in (401, 403):
-                        raise SyncError(
-                            "Sessão expirada ou sem permissão no Supabase "
-                            f"(HTTP {resp.status_code})."
+                        headers = self._headers(access_token=access_token)
+                        headers["Range-Unit"] = "items"
+                        headers["Range"] = f"{offset}-{offset + page_size - 1}"
+
+                        resp = await client.get(
+                            f"{self._rest_url}/{table}",
+                            params=params,
+                            headers=headers,
                         )
-                    if resp.status_code != 200:
-                        logger.warning(
-                            "Supabase pull skipped table %s (HTTP %s): %s",
-                            table,
-                            resp.status_code,
-                            resp.text[:200],
-                        )
-                        continue
-                    for row in resp.json():
-                        updated_raw = str(row.get("updated_at") or datetime.now(UTC).isoformat())
-                        deleted_raw = row.get("deleted_at")
-                        records.append(
-                            SyncRecord(
-                                entity_type=entity_type,
-                                entity_id=str(row["id"]),
-                                updated_at=datetime.fromisoformat(
-                                    updated_raw.replace("Z", "+00:00")
-                                ),
-                                deleted_at=(
-                                    datetime.fromisoformat(str(deleted_raw).replace("Z", "+00:00"))
-                                    if deleted_raw
-                                    else None
-                                ),
-                                payload=row,
+                        if resp.status_code in (401, 403):
+                            raise SyncError(
+                                "Sessão expirada ou sem permissão no Supabase "
+                                f"(HTTP {resp.status_code})."
                             )
-                        )
+                        if resp.status_code == 416:
+                            # Empty page beyond end of range
+                            break
+                        if resp.status_code not in (200, 206):
+                            logger.warning(
+                                "Supabase pull skipped table %s (HTTP %s): %s",
+                                table,
+                                resp.status_code,
+                                resp.text[:200],
+                            )
+                            break
+                        batch = resp.json()
+                        if not isinstance(batch, list) or not batch:
+                            break
+                        for row in batch:
+                            updated_raw = str(
+                                row.get("updated_at") or datetime.now(UTC).isoformat()
+                            )
+                            deleted_raw = row.get("deleted_at")
+                            records.append(
+                                SyncRecord(
+                                    entity_type=entity_type,
+                                    entity_id=str(row["id"]),
+                                    updated_at=datetime.fromisoformat(
+                                        updated_raw.replace("Z", "+00:00")
+                                    ),
+                                    deleted_at=(
+                                        datetime.fromisoformat(
+                                            str(deleted_raw).replace("Z", "+00:00")
+                                        )
+                                        if deleted_raw
+                                        else None
+                                    ),
+                                    payload=row,
+                                )
+                            )
+                        if len(batch) < page_size:
+                            break
+                        offset += page_size
         except httpx.HTTPError as exc:
             raise SyncError(f"Erro ao puxar deltas do Supabase: {exc}") from exc
 

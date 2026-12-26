@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import build_container
-from app.api.routes import audio, cards, fsrs, health, sync
+from app.api.routes import anki_import, audio, cards, fsrs, health, sync
 from app.core.config import Settings, get_settings
 from app.domain.exceptions import (
     AudioNotFoundError,
@@ -70,6 +70,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(audio.router)
     app.include_router(fsrs.router)
     app.include_router(sync.router)
+    app.include_router(anki_import.router)
 
     return app
 

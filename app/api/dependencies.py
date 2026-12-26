@@ -4,6 +4,7 @@ from fastapi import Request
 
 from app.application.gateways import AudioStorage, CardGenerator, SyncStore, TTSProvider
 from app.application.use_cases.generate_cards import EditCardsUseCase, GenerateCardsUseCase
+from app.application.use_cases.import_apkg import ImportApkgUseCase
 from app.application.use_cases.optimize_fsrs import OptimizeFSRSUseCase
 from app.application.use_cases.sync_data import SyncDataUseCase
 from app.application.use_cases.synthesize_audio import SynthesizeAudioUseCase
@@ -29,6 +30,7 @@ class AppContainer:
     synthesize_audio_uc: SynthesizeAudioUseCase
     optimize_fsrs_uc: OptimizeFSRSUseCase
     sync_data_uc: SyncDataUseCase
+    import_apkg_uc: ImportApkgUseCase
 
 
 def build_container(settings: Settings) -> AppContainer:
@@ -88,6 +90,7 @@ def build_container(settings: Settings) -> AppContainer:
         ),
         optimize_fsrs_uc=OptimizeFSRSUseCase(),
         sync_data_uc=SyncDataUseCase(sync_store),
+        import_apkg_uc=ImportApkgUseCase(sync_store),
     )
 
 
