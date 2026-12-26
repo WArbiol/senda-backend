@@ -168,6 +168,10 @@ class SupabaseSyncStore(SyncStore):
                         else (_iso_utc(mut.updated_at) if mut.operation == "delete" else None)
                     )
 
+                    if mut.operation == "delete" and not existing_rows:
+                        skipped += 1
+                        continue
+
                     if mut.operation == "delete" and existing_rows:
                         resp = await client.patch(
                             f"{self._rest_url}/{table}",
@@ -230,7 +234,18 @@ class SupabaseSyncStore(SyncStore):
                         params=params,
                         headers=self._headers(access_token=access_token),
                     )
+                    if resp.status_code in (401, 403):
+                        raise SyncError(
+                            "Sessão expirada ou sem permissão no Supabase "
+                            f"(HTTP {resp.status_code})."
+                        )
                     if resp.status_code != 200:
+                        logger.warning(
+                            "Supabase pull skipped table %s (HTTP %s): %s",
+                            table,
+                            resp.status_code,
+                            resp.text[:200],
+                        )
                         continue
                     for row in resp.json():
                         updated_raw = str(row.get("updated_at") or datetime.now(UTC).isoformat())

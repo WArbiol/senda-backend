@@ -250,3 +250,60 @@ def test_supabase_sync_store_forwards_user_jwt_and_normalizes_jsonb() -> None:
     assert normalized["easy_days_json"] == {"1": 1.0, "6": 0.5, "7": 0.0}
     assert normalized["notes_json"] == ["nota 1"]
     assert normalized["name"] == "Anki FSRS"
+
+
+@pytest.mark.asyncio
+async def test_supabase_sync_store_raises_on_401_pull_and_skips_missing_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from app.domain.exceptions import SyncError
+    from app.domain.sync import SyncMutation
+    from app.infrastructure.sync.supabase_sync_store import SupabaseSyncStore
+
+    store = SupabaseSyncStore(
+        supabase_url="https://demo.supabase.co",
+        api_key="sb_publishable_test",
+    )
+
+    real_async_client = httpx.AsyncClient
+
+    # 1. Pull receiving HTTP 401 -> raises SyncError (never silently empty)
+    def _unauth_transport(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"message": "JWT expired"})
+
+    monkeypatch.setattr(
+        "app.infrastructure.sync.supabase_sync_store.httpx.AsyncClient",
+        lambda **_kw: real_async_client(transport=httpx.MockTransport(_unauth_transport)),
+    )
+    with pytest.raises(SyncError):
+        await store.pull("user-1", access_token="expired-jwt")
+
+    # 2. Delete of a local-only row that doesn't exist in Supabase -> cleanly skipped without POST
+    methods_called: list[str] = []
+
+    def _delete_transport(request: httpx.Request) -> httpx.Response:
+        methods_called.append(request.method)
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(
+        "app.infrastructure.sync.supabase_sync_store.httpx.AsyncClient",
+        lambda **_kw: real_async_client(transport=httpx.MockTransport(_delete_transport)),
+    )
+    applied, skipped = await store.push(
+        "user-1",
+        [
+            SyncMutation(
+                entity_type="deck",
+                entity_id="local-only-deck",
+                operation="delete",
+                updated_at=datetime.now(UTC),
+                payload={"id": "local-only-deck"},
+            )
+        ],
+        access_token="valid-jwt",
+    )
+    assert applied == 0
+    assert skipped == 1
+    assert methods_called == ["GET"]

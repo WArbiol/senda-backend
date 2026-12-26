@@ -42,6 +42,7 @@ def _decode_supabase_jwt_local(token: str, settings: Settings) -> dict[str, obje
                 secret,
                 algorithms=["HS256"],
                 audience="authenticated",
+                leeway=10,
             )
         )
 
@@ -56,6 +57,7 @@ def _decode_supabase_jwt_local(token: str, settings: Settings) -> dict[str, obje
                 algorithms=["RS256", "ES256"],
                 audience="authenticated",
                 issuer=issuer,
+                leeway=10,
             )
         )
 
@@ -113,7 +115,7 @@ async def get_auth_context(
         )
     except HTTPException:
         raise
-    except jwt.PyJWTError as exc:
+    except (jwt.PyJWTError, NotImplementedError, OSError) as exc:
         verified_uid = await _verify_via_supabase_auth_api(token, settings)
         if verified_uid:
             return AuthContext(user_id=verified_uid, access_token=token)
