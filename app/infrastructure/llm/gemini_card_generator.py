@@ -69,9 +69,9 @@ class GeminiCardGenerator(CardGenerator):
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-3.8-flash",
+        model: str = "gemini-3.5-flash-lite",
         fallback_models: Sequence[str] | None = None,
-        timeout_seconds: float = 17.0,
+        timeout_seconds: float = 15.0,
         client: Any | None = None,
     ) -> None:
         self._models = _build_model_cascade(model, fallback_models)

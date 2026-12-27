@@ -6,10 +6,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_FALLBACK_MODELS = (
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
 )
 
@@ -41,9 +38,9 @@ class Settings(BaseSettings):
 
     # Gemini LLM
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
-    gemini_model: str = Field(default="gemini-3.8-flash")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite")
     gemini_fallback_models: list[str] = Field(default_factory=lambda: list(DEFAULT_FALLBACK_MODELS))
-    gemini_timeout_seconds: float = Field(default=17.0)
+    gemini_timeout_seconds: float = Field(default=15.0)
 
     # Google Cloud TTS (Chirp 3: HD)
     google_tts_api_key: SecretStr = Field(default=SecretStr(""))
