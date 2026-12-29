@@ -1,11 +1,24 @@
 import base64
 import struct
+from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
+from app.application.use_cases.synthesize_audio import SynthesizeAudioUseCase
+from app.core.config import DEFAULT_FALLBACK_MODELS, Settings
+from app.domain.exceptions import UnsupportedTTSLanguageError
+from app.domain.languages import KOKORO_ACTIVE_VOICES, resolve_kokoro_voice
+from app.infrastructure.tts.audio_storage import LocalDiskAudioStorage, SupabaseAudioStorage
 from app.infrastructure.tts.google_chirp3_tts import GoogleChirp3TTSProvider
+from app.infrastructure.tts.kokoro_tts import (
+    KokoroTTSProvider,
+    clear_kokoro_singleton_cache,
+    encode_pcm_to_mp3,
+)
+from app.main import create_app
 
 
 @pytest.mark.asyncio
@@ -152,3 +165,326 @@ async def test_audio_synthesize_resolves_multilanguage_chirp3_voices(client: Asy
     )
     assert ja_resp.status_code == 200
     assert ja_resp.json()["voice_name"] == "ja-JP-Chirp3-HD-Aoede"
+
+
+def test_kokoro_voice_resolution_all_5_languages_female_and_male() -> None:
+    expected = {
+        "en": ("en-US", "en-us", "af_heart", "am_michael"),
+        "en-US": ("en-US", "en-us", "af_heart", "am_michael"),
+        "es": ("es-ES", "es", "ef_dora", "em_alex"),
+        "es-ES": ("es-ES", "es", "ef_dora", "em_alex"),
+        "pt": ("pt-BR", "pt-br", "pf_dora", "pm_alex"),
+        "pt-BR": ("pt-BR", "pt-br", "pf_dora", "pm_alex"),
+        "fr": ("fr-FR", "fr-fr", "ff_siwis", "ff_siwis"),
+        "it": ("it-IT", "it", "if_sara", "im_nicola"),
+    }
+    for code, (bcp47, kokoro_lang, female_voice, male_voice) in expected.items():
+        assert resolve_kokoro_voice(code, gender="female") == (bcp47, kokoro_lang, female_voice)
+        assert resolve_kokoro_voice(code, gender="male") == (bcp47, kokoro_lang, male_voice)
+
+    # Legacy Chirp3 voice names from older cards are ignored in favor of requested gender
+    assert resolve_kokoro_voice(
+        "en-US", gender="female", voice_name="en-US-Chirp3-HD-Charon"
+    ) == ("en-US", "en-us", "af_heart")
+
+    # Explicit valid Kokoro voice is honored
+    assert resolve_kokoro_voice("en-US", gender="female", voice_name="am_michael") == (
+        "en-US",
+        "en-us",
+        "am_michael",
+    )
+
+    assert len(KOKORO_ACTIVE_VOICES) == 9
+
+    # Languages outside the 5 native Kokoro languages raise UnsupportedTTSLanguageError
+    for unsupported in ("de", "ja", "ko", "zh", "ru", "nl", "ar", "general"):
+        with pytest.raises(UnsupportedTTSLanguageError):
+            resolve_kokoro_voice(unsupported)
+
+
+@pytest.mark.asyncio
+async def test_kokoro_tts_provider_lazy_singleton_and_mp3_output(tmp_path: Path) -> None:
+    clear_kokoro_singleton_cache()
+    load_calls = 0
+    synth_calls: list[tuple[str, str, str]] = []
+
+    class _FakeKokoroEngine:
+        def create(
+            self,
+            text: str,
+            *,
+            voice: str,
+            speed: float = 1.0,
+            lang: str = "en-us",
+        ) -> tuple[np.ndarray, int]:
+            synth_calls.append((text, voice, lang))
+            return np.zeros(2400, dtype=np.float32), 24000
+
+    def _factory(_model_path: str, _voices_path: str) -> _FakeKokoroEngine:
+        nonlocal load_calls
+        load_calls += 1
+        return _FakeKokoroEngine()
+
+    def _fake_encoder(samples: np.ndarray, sample_rate: int, bitrate: str) -> bytes:
+        assert sample_rate == 24000
+        assert bitrate == "96k"
+        assert len(samples) == 2400
+        return b"ID3FAKEKOKOROMP3"
+
+    provider = KokoroTTSProvider(
+        model_path=tmp_path / "kokoro.onnx",
+        voices_path=tmp_path / "voices.bin",
+        engine_factory=_factory,
+        mp3_encoder=_fake_encoder,
+    )
+    # Lazy: constructor must NOT load ONNX engine
+    assert load_calls == 0
+
+    first = await provider.synthesize("Clutching", "en-US", "af_heart")
+    second = await provider.synthesize("Bonjour", "fr-FR", "ff_siwis")
+
+    assert load_calls == 1
+    assert first.mime_type == "audio/mpeg"
+    assert first.provider == "kokoro_82m"
+    assert first.audio_bytes == b"ID3FAKEKOKOROMP3"
+    assert second.provider == "kokoro_82m"
+    assert synth_calls == [
+        ("Clutching", "af_heart", "en-us"),
+        ("Bonjour", "ff_siwis", "fr-fr"),
+    ]
+    clear_kokoro_singleton_cache()
+
+
+@pytest.mark.asyncio
+async def test_kokoro_api_female_male_cache_and_unsupported_language(tmp_path: Path) -> None:
+    clear_kokoro_singleton_cache()
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeKokoroEngine:
+        def create(
+            self,
+            text: str,
+            *,
+            voice: str,
+            speed: float = 1.0,
+            lang: str = "en-us",
+        ) -> tuple[np.ndarray, int]:
+            calls.append((text, voice, lang))
+            return np.zeros(1200, dtype=np.float32), 24000
+
+    settings = Settings(
+        app_env="development",
+        data_dir=str(tmp_path / "data"),
+        public_base_url="http://testserver",
+        tts_provider="local_wav",
+        gemini_api_key="",
+        google_tts_api_key="",
+        supabase_url="",
+        supabase_service_role_key="",
+    )
+    app = create_app(settings_override=settings)
+    kokoro = KokoroTTSProvider(
+        model_path=tmp_path / "kokoro-api.onnx",
+        voices_path=tmp_path / "voices-api.bin",
+        engine_factory=lambda _m, _v: _FakeKokoroEngine(),
+        mp3_encoder=lambda _s, _sr, _b: b"ID3KOKOROMP3BYTES",
+    )
+    storage = LocalDiskAudioStorage(settings.audio_cache_dir)
+    app.state.container.tts_provider = kokoro
+    app.state.container.synthesize_audio_uc = SynthesizeAudioUseCase(
+        provider=kokoro,
+        storage=storage,
+        public_base_url=settings.public_base_url,
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        # 1. Default female voice for en-US
+        r1 = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={"text": "Clutching her bag.", "language_code": "en-US"},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["provider"] == "kokoro_82m"
+        assert b1["voice_name"] == "af_heart"
+        assert b1["language_code"] == "en-US"
+        assert b1["mime_type"] == "audio/mpeg"
+        assert b1["cached"] is False
+
+        # 2. Calling with short code "en" hits the EXACT same SHA-256 cache entry
+        r2 = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={"text": "Clutching her bag.", "language_code": "en"},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["audio_hash"] == b1["audio_hash"]
+        assert b2["cached"] is True
+
+        # 3. Male voice produces distinct hash & voice
+        r3 = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={
+                "text": "Clutching her bag.",
+                "language_code": "en-US",
+                "voice_gender": "male",
+            },
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3["voice_name"] == "am_michael"
+        assert b3["audio_hash"] != b1["audio_hash"]
+        assert b3["cached"] is False
+
+        # 4. French male falls back to ff_siwis
+        r_fr = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={"text": "Bonjour.", "language_code": "fr", "voice_gender": "male"},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r_fr.status_code == 200
+        assert r_fr.json()["voice_name"] == "ff_siwis"
+
+        # 5. Unsupported language returns HTTP 400
+        r_de = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={"text": "Guten Tag.", "language_code": "de-DE"},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r_de.status_code == 400
+
+    assert len(calls) == 3
+    clear_kokoro_singleton_cache()
+
+
+@pytest.mark.asyncio
+async def test_audio_hardening_limits_text_300_and_batch_6(client: AsyncClient) -> None:
+    too_long = await client.post(
+        "/api/v1/audio/synthesize",
+        json={"text": "a" * 301, "language_code": "en-US"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert too_long.status_code == 422
+
+    exact_300 = await client.post(
+        "/api/v1/audio/synthesize",
+        json={"text": "a" * 300, "language_code": "en-US"},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert exact_300.status_code == 200
+
+    too_many = await client.post(
+        "/api/v1/audio/synthesize-batch",
+        json={"items": [{"text": f"Sentence {i}", "language_code": "en-US"} for i in range(7)]},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert too_many.status_code == 422
+
+    exact_6 = await client.post(
+        "/api/v1/audio/synthesize-batch",
+        json={"items": [{"text": f"Sentence {i}", "language_code": "en-US"} for i in range(6)]},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert exact_6.status_code == 200
+    assert len(exact_6.json()["items"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_audio_rate_limit_returns_429_with_retry_after(tmp_path: Path) -> None:
+    settings = Settings(
+        app_env="development",
+        data_dir=str(tmp_path / "data"),
+        public_base_url="http://testserver",
+        tts_provider="local_wav",
+        audio_rate_limit_per_minute=3,
+        gemini_api_key="",
+        google_tts_api_key="",
+        supabase_url="",
+        supabase_service_role_key="",
+    )
+    app = create_app(settings_override=settings)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        for i in range(3):
+            ok = await ac.post(
+                "/api/v1/audio/synthesize",
+                json={"text": f"Hello {i}", "language_code": "en-US"},
+                headers={"Authorization": "Bearer dev-local-token"},
+            )
+            assert ok.status_code == 200
+
+        blocked = await ac.post(
+            "/api/v1/audio/synthesize",
+            json={"text": "Hello 4", "language_code": "en-US"},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert blocked.status_code == 429
+        assert int(blocked.headers.get("retry-after", "0")) >= 1
+
+
+def test_default_fallback_models_excludes_gemini_3_8_flash() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
+    assert "gemini-3.8-flash" not in DEFAULT_FALLBACK_MODELS
+    assert "gemini-3.8-flash" not in settings.gemini_fallback_models
+
+
+def test_encode_pcm_to_mp3_produces_valid_mp3_bytes() -> None:
+    sample_rate = 24000
+    t = np.linspace(0.0, 0.25, int(sample_rate * 0.25), endpoint=False, dtype=np.float32)
+    sine = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    mp3_bytes = encode_pcm_to_mp3(sine, sample_rate, bitrate="96k")
+    assert len(mp3_bytes) > 500
+    assert mp3_bytes.startswith(b"ID3") or mp3_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+
+
+def test_supabase_audio_storage_headers_support_modern_secret_key(tmp_path: Path) -> None:
+    local = LocalDiskAudioStorage(tmp_path / "cache")
+
+    modern = SupabaseAudioStorage(
+        local_cache=local,
+        supabase_url="https://example.supabase.co",
+        service_role_key="sb_secret_dummy_test_value_123456",
+    )
+    modern_headers = modern._headers("audio/mpeg")
+    assert modern_headers["apikey"] == "sb_secret_dummy_test_value_123456"
+    assert "Authorization" not in modern_headers
+    assert modern_headers["Content-Type"] == "audio/mpeg"
+
+    legacy = SupabaseAudioStorage(
+        local_cache=local,
+        supabase_url="https://example.supabase.co",
+        service_role_key="legacy.jwt.token",
+    )
+    legacy_headers = legacy._headers()
+    assert legacy_headers["apikey"] == "legacy.jwt.token"
+    assert legacy_headers["Authorization"] == "Bearer legacy.jwt.token"
+
+
+@pytest.mark.asyncio
+async def test_audio_synthesize_raw_single_round_trip_and_cache(client: AsyncClient) -> None:
+    payload = {"text": "Single round trip audio.", "language_code": "en-US"}
+    first = await client.post(
+        "/api/v1/audio/synthesize-raw",
+        json=payload,
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert first.status_code == 200
+    assert first.headers["content-type"].startswith("audio/wav")
+    assert first.headers["x-audio-cached"] == "false"
+    assert len(first.headers["x-audio-hash"]) == 64
+    assert first.content[:4] == b"RIFF"
+
+    second = await client.post(
+        "/api/v1/audio/synthesize-raw",
+        json=payload,
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert second.status_code == 200
+    assert second.headers["x-audio-cached"] == "true"
+    assert second.headers["x-audio-hash"] == first.headers["x-audio-hash"]
+    assert second.content == first.content

@@ -307,3 +307,42 @@ async def test_supabase_sync_store_raises_on_401_pull_and_skips_missing_delete(
     assert applied == 0
     assert skipped == 1
     assert methods_called == ["GET"]
+
+    # 3. Push failure (HTTP 500 or constraint 400) -> raises SyncError (never silently skipped!)
+    def _failing_post_transport(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(500, json={"message": "temporary database error"})
+
+    monkeypatch.setattr(
+        "app.infrastructure.sync.supabase_sync_store.httpx.AsyncClient",
+        lambda **_kw: real_async_client(transport=httpx.MockTransport(_failing_post_transport)),
+    )
+    with pytest.raises(SyncError):
+        await store.push(
+            "user-1",
+            [
+                SyncMutation(
+                    entity_type="card",
+                    entity_id="card-sibling-1",
+                    operation="upsert",
+                    updated_at=datetime.now(UTC),
+                    payload={
+                        "id": "card-sibling-1",
+                        "buried_until": datetime.now(UTC).isoformat(),
+                    },
+                )
+            ],
+            access_token="valid-jwt",
+        )
+
+    # 4. Pull receiving HTTP 500 -> raises SyncError (never silently skips a table)
+    def _failing_pull_transport(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "upstream unavailable"})
+
+    monkeypatch.setattr(
+        "app.infrastructure.sync.supabase_sync_store.httpx.AsyncClient",
+        lambda **_kw: real_async_client(transport=httpx.MockTransport(_failing_pull_transport)),
+    )
+    with pytest.raises(SyncError):
+        await store.pull("user-1", access_token="valid-jwt")

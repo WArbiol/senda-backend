@@ -10,8 +10,10 @@ from app.domain.exceptions import (
     AuthenticationError,
     CardGenerationError,
     QuotaExceededError,
+    RateLimitExceededError,
     SyncError,
     TTSProviderError,
+    UnsupportedTTSLanguageError,
 )
 
 
@@ -24,7 +26,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         version="0.1.0",
         description=(
             "Offline-first vocabulary flashcards API: Gemini structured card generation, "
-            "Google Cloud TTS Chirp 3: HD with global SHA-256 hash cache, FSRS weight "
+            "Kokoro-82M neural TTS with global SHA-256 hash cache, FSRS weight "
             "optimization, and LWW / append-only Delta Sync."
         ),
     )
@@ -37,6 +39,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_credentials=allow_origins != ["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "X-Audio-Hash",
+            "X-Audio-Cached",
+            "X-Audio-Voice",
+            "X-Audio-Provider",
+        ],
+        max_age=86400,
     )
 
     @app.exception_handler(AuthenticationError)
@@ -53,8 +62,24 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             status_code=status.HTTP_429_TOO_MANY_REQUESTS, content={"detail": str(exc)}
         )
 
+    @app.exception_handler(RateLimitExceededError)
+    async def handle_rate_limit_error(
+        _request: Request, exc: RateLimitExceededError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": str(exc)},
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
     @app.exception_handler(CardGenerationError)
     async def handle_card_error(_request: Request, exc: CardGenerationError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
+
+    @app.exception_handler(UnsupportedTTSLanguageError)
+    async def handle_unsupported_tts_language(
+        _request: Request, exc: UnsupportedTTSLanguageError
+    ) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
 
     @app.exception_handler(TTSProviderError)

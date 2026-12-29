@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
+from app.api.rate_limit import SlidingWindowRateLimiter
 from app.application.gateways import AudioStorage, CardGenerator, SyncStore, TTSProvider
 from app.application.use_cases.generate_cards import EditCardsUseCase, GenerateCardsUseCase
 from app.application.use_cases.import_apkg import ImportApkgUseCase
@@ -15,6 +16,7 @@ from app.infrastructure.sync.sqlite_sync_store import LocalSqliteSyncStore
 from app.infrastructure.sync.supabase_sync_store import SupabaseSyncStore
 from app.infrastructure.tts.audio_storage import LocalDiskAudioStorage, SupabaseAudioStorage
 from app.infrastructure.tts.google_chirp3_tts import GoogleChirp3TTSProvider
+from app.infrastructure.tts.kokoro_tts import KokoroTTSProvider
 from app.infrastructure.tts.local_wav_tts import LocalWavTTSProvider
 
 
@@ -25,12 +27,39 @@ class AppContainer:
     tts_provider: TTSProvider
     audio_storage: AudioStorage
     sync_store: SyncStore
+    audio_rate_limiter: SlidingWindowRateLimiter
     generate_cards_uc: GenerateCardsUseCase
     edit_cards_uc: EditCardsUseCase
     synthesize_audio_uc: SynthesizeAudioUseCase
     optimize_fsrs_uc: OptimizeFSRSUseCase
     sync_data_uc: SyncDataUseCase
     import_apkg_uc: ImportApkgUseCase
+
+
+def _build_tts_provider(settings: Settings) -> TTSProvider:
+    if settings.tts_provider == "local_wav":
+        return LocalWavTTSProvider()
+    if settings.tts_provider == "chirp3":
+        if settings.is_chirp3_configured:
+            return GoogleChirp3TTSProvider(
+                api_key=settings.google_tts_api_key.get_secret_value(),
+                access_token=settings.google_tts_access_token.get_secret_value(),
+                endpoint=settings.google_tts_endpoint,
+            )
+        return LocalWavTTSProvider()
+    if settings.is_kokoro_configured:
+        return KokoroTTSProvider(
+            model_path=settings.resolved_kokoro_model_path,
+            voices_path=settings.resolved_kokoro_voices_path,
+            mp3_bitrate=settings.kokoro_mp3_bitrate,
+        )
+    if settings.is_chirp3_configured:
+        return GoogleChirp3TTSProvider(
+            api_key=settings.google_tts_api_key.get_secret_value(),
+            access_token=settings.google_tts_access_token.get_secret_value(),
+            endpoint=settings.google_tts_endpoint,
+        )
+    return LocalWavTTSProvider()
 
 
 def build_container(settings: Settings) -> AppContainer:
@@ -44,14 +73,11 @@ def build_container(settings: Settings) -> AppContainer:
     else:
         card_generator = LocalDemoCardGenerator()
 
-    if settings.is_chirp3_configured:
-        tts_provider: TTSProvider = GoogleChirp3TTSProvider(
-            api_key=settings.google_tts_api_key.get_secret_value(),
-            access_token=settings.google_tts_access_token.get_secret_value(),
-            endpoint=settings.google_tts_endpoint,
-        )
-    else:
-        tts_provider = LocalWavTTSProvider()
+    tts_provider = _build_tts_provider(settings)
+    audio_rate_limiter = SlidingWindowRateLimiter(
+        max_units=settings.audio_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
 
     local_audio = LocalDiskAudioStorage(settings.audio_cache_dir)
     if settings.is_supabase_service_role_configured:
@@ -79,6 +105,7 @@ def build_container(settings: Settings) -> AppContainer:
         tts_provider=tts_provider,
         audio_storage=audio_storage,
         sync_store=sync_store,
+        audio_rate_limiter=audio_rate_limiter,
         generate_cards_uc=GenerateCardsUseCase(card_generator),
         edit_cards_uc=EditCardsUseCase(card_generator),
         synthesize_audio_uc=SynthesizeAudioUseCase(

@@ -14,6 +14,7 @@ def test_settings(tmp_path: Path) -> Settings:
         app_env="development",
         data_dir=str(tmp_path / "data"),
         public_base_url="http://testserver",
+        tts_provider="local_wav",
         gemini_api_key="",
         google_tts_api_key="",
         google_tts_access_token="",

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -10,10 +11,14 @@ class SynthesizedAudio:
     provider: str
 
 
+VoiceGender = Literal["female", "male"]
+
+
 class AudioSynthesizeRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=2000)
+    text: str = Field(min_length=1, max_length=300)
     language_code: str = Field(default="en-US", min_length=2, max_length=16)
     voice_name: str | None = Field(default=None, max_length=100)
+    voice_gender: VoiceGender = Field(default="female")
 
     @field_validator("text")
     @classmethod
@@ -36,7 +41,7 @@ class AudioSynthesizeResponse(BaseModel):
 
 
 class AudioBatchRequest(BaseModel):
-    items: list[AudioSynthesizeRequest] = Field(min_length=1, max_length=60)
+    items: list[AudioSynthesizeRequest] = Field(min_length=1, max_length=6)
 
 
 class AudioBatchResponse(BaseModel):
