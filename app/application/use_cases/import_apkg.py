@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from app.application.gateways import SyncStore
 from app.domain.exceptions import CardGenerationError
 from app.domain.languages import resolve_default_chirp_voice
+from app.domain.media import extract_apkg_media_map, extract_first_image_from_html
 from app.domain.sync import SyncMutation
 from app.infrastructure.sync.supabase_sync_store import SupabaseSyncStore
 
@@ -332,14 +333,17 @@ class ImportApkgUseCase:
         if not notes_rows:
             raise CardGenerationError("Nenhum card encontrado dentro deste arquivo .apkg.")
 
+        media_map = extract_apkg_media_map(apkg_bytes)
         parsed_by_nid: dict[int, dict[str, Any]] = {}
         for anki_nid, _guid, _tags, flds in notes_rows:
             parts = str(flds).split("\x1f")
-            parsed_by_nid[anki_nid] = parse_anki_note_fields(
-                final_deck_name,
-                parts[0] if len(parts) > 0 else "",
-                parts[1] if len(parts) > 1 else "",
-            )
+            raw_front = parts[0] if len(parts) > 0 else ""
+            raw_back = parts[1] if len(parts) > 1 else ""
+            parsed_note = parse_anki_note_fields(final_deck_name, raw_front, raw_back)
+            parsed_note["image_data"] = extract_first_image_from_html(
+                raw_front, media_map
+            ) or extract_first_image_from_html(raw_back, media_map)
+            parsed_by_nid[anki_nid] = parsed_note
 
         target_lang = _detect_deck_language(final_deck_name, list(parsed_by_nid.values()))
         voice_name = resolve_default_chirp_voice(target_lang)
@@ -423,6 +427,7 @@ class ImportApkgUseCase:
                     "word": word_val,
                     "notes_json": parsed["notes"],
                     "tags_json": tags,
+                    "image_data": parsed.get("image_data"),
                     "source_type": "anki_import",
                     "anki_guid": str(guid),
                     "updated_at": now_iso,

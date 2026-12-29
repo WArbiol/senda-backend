@@ -346,3 +346,64 @@ async def test_supabase_sync_store_raises_on_401_pull_and_skips_missing_delete(
     )
     with pytest.raises(SyncError):
         await store.pull("user-1", access_token="valid-jwt")
+
+
+@pytest.mark.asyncio
+async def test_sync_sanitizes_and_roundtrips_note_image_data(client: AsyncClient) -> None:
+    t1 = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
+    unsafe_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">'
+        '<script>alert(1)</script><rect width="120" height="60" onclick="evil()"/>'
+        "</svg>"
+    )
+    push_resp = await client.post(
+        "/api/v1/sync/push",
+        json={
+            "mutations": [
+                {
+                    "entity_type": "note",
+                    "entity_id": "note-img-1",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "note-img-1",
+                        "deck_id": "deck-1",
+                        "front": "Lista expansível",
+                        "word": "Accordion",
+                        "image_data": unsafe_svg,
+                    },
+                },
+                {
+                    "entity_type": "note",
+                    "entity_id": "note-img-invalid",
+                    "operation": "upsert",
+                    "updated_at": t1.isoformat(),
+                    "payload": {
+                        "id": "note-img-invalid",
+                        "deck_id": "deck-1",
+                        "front": "Teste",
+                        "word": "Test",
+                        "image_data": "javascript:alert(1)",
+                    },
+                },
+            ]
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert push_resp.status_code == 200
+    assert push_resp.json()["applied"] == 2
+
+    pull_resp = await client.get(
+        "/api/v1/sync/pull",
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert pull_resp.status_code == 200
+    records = pull_resp.json()["records"]
+    img_note = next(r for r in records if r["entity_id"] == "note-img-1")
+    image_data = img_note["payload"]["image_data"]
+    assert image_data.startswith("data:image/svg+xml;utf8,")
+    assert "script" not in image_data.lower()
+    assert "onclick" not in image_data.lower()
+
+    invalid_note = next(r for r in records if r["entity_id"] == "note-img-invalid")
+    assert invalid_note["payload"]["image_data"] is None

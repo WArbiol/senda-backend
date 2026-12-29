@@ -1,11 +1,28 @@
 from datetime import UTC, datetime
 
 from app.application.gateways import SyncStore
+from app.domain.media import sanitize_card_image_data
 from app.domain.sync import (
+    SyncMutation,
     SyncPullResponse,
     SyncPushRequest,
     SyncPushResponse,
 )
+
+
+def _sanitize_mutations(mutations: list[SyncMutation]) -> list[SyncMutation]:
+    sanitized: list[SyncMutation] = []
+    for mut in mutations:
+        if mut.entity_type == "note" and "image_data" in mut.payload:
+            payload = dict(mut.payload)
+            raw_image = payload.get("image_data")
+            payload["image_data"] = (
+                sanitize_card_image_data(raw_image) if isinstance(raw_image, str) else None
+            )
+            sanitized.append(mut.model_copy(update={"payload": payload}))
+        else:
+            sanitized.append(mut)
+    return sanitized
 
 
 class SyncDataUseCase:
@@ -19,9 +36,10 @@ class SyncDataUseCase:
         *,
         access_token: str | None = None,
     ) -> SyncPushResponse:
+        clean_mutations = _sanitize_mutations(request.mutations)
         applied, skipped = await self._store.push(
             user_id=user_id,
-            mutations=request.mutations,
+            mutations=clean_mutations,
             access_token=access_token,
         )
         return SyncPushResponse(
