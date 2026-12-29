@@ -9,7 +9,11 @@ from app.domain.audio import (
     AudioSynthesizeResponse,
 )
 from app.domain.exceptions import AudioNotFoundError
-from app.domain.languages import resolve_default_chirp_voice
+from app.domain.languages import (
+    VoiceGender,
+    resolve_default_chirp_voice,
+    resolve_kokoro_voice,
+)
 
 
 def normalize_tts_text(text: str) -> str:
@@ -21,11 +25,24 @@ def resolve_voice_name(
     voice_name: str | None,
     default_voice_es: str,
     default_voice_en: str,
-) -> str:
+    *,
+    provider_name: str = "local_wav",
+    voice_gender: VoiceGender = "female",
+) -> tuple[str, str]:
+    """Return (canonical_language_code, resolved_voice_name) for the active provider."""
+    if provider_name == "kokoro_82m":
+        bcp47, _kokoro_lang, resolved = resolve_kokoro_voice(
+            language_code,
+            gender=voice_gender,
+            voice_name=voice_name,
+        )
+        return bcp47, resolved
+
+    cleaned_lang = language_code.strip()
     if voice_name and voice_name.strip():
-        return voice_name.strip()
-    return resolve_default_chirp_voice(
-        language_code,
+        return cleaned_lang, voice_name.strip()
+    return cleaned_lang, resolve_default_chirp_voice(
+        cleaned_lang,
         default_voice_es=default_voice_es,
         default_voice_en=default_voice_en,
     )
@@ -60,30 +77,36 @@ class SynthesizeAudioUseCase:
     def _build_url(self, audio_hash: str) -> str:
         return f"{self._public_base_url}/api/v1/audio/{audio_hash}"
 
-    async def synthesize_one(self, request: AudioSynthesizeRequest) -> AudioSynthesizeResponse:
+    async def synthesize_one_with_bytes(
+        self, request: AudioSynthesizeRequest
+    ) -> tuple[AudioSynthesizeResponse, bytes]:
         normalized = normalize_tts_text(request.text)
-        language_code = request.language_code.strip()
-        voice_name = resolve_voice_name(
-            language_code=language_code,
+        provider_name = self._provider.provider_name
+        language_code, voice_name = resolve_voice_name(
+            language_code=request.language_code,
             voice_name=request.voice_name,
             default_voice_es=self._default_voice_es,
             default_voice_en=self._default_voice_en,
+            provider_name=provider_name,
+            voice_gender=request.voice_gender,
         )
-        provider_name = self._provider.provider_name
         audio_hash = compute_audio_hash(normalized, language_code, voice_name, provider_name)
 
         existing = await self._storage.get(audio_hash)
         if existing is not None:
             audio_bytes, mime_type = existing
-            return AudioSynthesizeResponse(
-                audio_hash=audio_hash,
-                audio_url=self._build_url(audio_hash),
-                mime_type=mime_type,
-                provider=provider_name,
-                voice_name=voice_name,
-                language_code=language_code,
-                cached=True,
-                size_bytes=len(audio_bytes),
+            return (
+                AudioSynthesizeResponse(
+                    audio_hash=audio_hash,
+                    audio_url=self._build_url(audio_hash),
+                    mime_type=mime_type,
+                    provider=provider_name,
+                    voice_name=voice_name,
+                    language_code=language_code,
+                    cached=True,
+                    size_bytes=len(audio_bytes),
+                ),
+                audio_bytes,
             )
 
         synthesized = await self._provider.synthesize(
@@ -100,16 +123,23 @@ class SynthesizeAudioUseCase:
             voice_name=voice_name,
             provider=synthesized.provider,
         )
-        return AudioSynthesizeResponse(
-            audio_hash=audio_hash,
-            audio_url=self._build_url(audio_hash),
-            mime_type=synthesized.mime_type,
-            provider=synthesized.provider,
-            voice_name=voice_name,
-            language_code=language_code,
-            cached=False,
-            size_bytes=len(synthesized.audio_bytes),
+        return (
+            AudioSynthesizeResponse(
+                audio_hash=audio_hash,
+                audio_url=self._build_url(audio_hash),
+                mime_type=synthesized.mime_type,
+                provider=synthesized.provider,
+                voice_name=voice_name,
+                language_code=language_code,
+                cached=False,
+                size_bytes=len(synthesized.audio_bytes),
+            ),
+            synthesized.audio_bytes,
         )
+
+    async def synthesize_one(self, request: AudioSynthesizeRequest) -> AudioSynthesizeResponse:
+        meta, _bytes = await self.synthesize_one_with_bytes(request)
+        return meta
 
     async def synthesize_batch(self, request: AudioBatchRequest) -> AudioBatchResponse:
         results: list[AudioSynthesizeResponse] = []

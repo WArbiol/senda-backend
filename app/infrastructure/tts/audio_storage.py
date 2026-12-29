@@ -86,12 +86,19 @@ class SupabaseAudioStorage(AudioStorage):
         self._base_url = supabase_url.rstrip("/")
         self._service_role_key = service_role_key
         self._bucket = bucket
+        self._client = httpx.AsyncClient(
+            timeout=15.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
 
     def _headers(self, content_type: str | None = None) -> dict[str, str]:
         headers = {
             "apikey": self._service_role_key,
-            "Authorization": f"Bearer {self._service_role_key}",
         }
+        # Modern Supabase Secret keys (sb_secret_...) are opaque (not JWTs) and must
+        # only be sent in `apikey`; legacy service_role JWTs also need Authorization Bearer.
+        if not self._service_role_key.startswith("sb_"):
+            headers["Authorization"] = f"Bearer {self._service_role_key}"
         if content_type:
             headers["Content-Type"] = content_type
         return headers
@@ -101,37 +108,38 @@ class SupabaseAudioStorage(AudioStorage):
         if cached is not None:
             return cached
 
-        # Check Supabase metadata + storage object
+        # Check Supabase metadata + storage object via pooled keep-alive client
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                meta_resp = await client.get(
-                    f"{self._base_url}/rest/v1/audio_assets",
-                    params={"hash": f"eq.{audio_hash}", "select": "storage_path,mime_type"},
-                    headers=self._headers(),
-                )
-                if meta_resp.status_code != 200 or not meta_resp.json():
-                    return None
-                row = meta_resp.json()[0]
-                storage_path = row["storage_path"]
-                mime_type = row.get("mime_type", "audio/mpeg")
+            meta_resp = await self._client.get(
+                f"{self._base_url}/rest/v1/audio_assets",
+                params={"hash": f"eq.{audio_hash}", "select": "storage_path,mime_type"},
+                headers=self._headers(),
+                timeout=10.0,
+            )
+            if meta_resp.status_code != 200 or not meta_resp.json():
+                return None
+            row = meta_resp.json()[0]
+            storage_path = row["storage_path"]
+            mime_type = row.get("mime_type", "audio/mpeg")
 
-                obj_resp = await client.get(
-                    f"{self._base_url}/storage/v1/object/{self._bucket}/{storage_path}",
-                    headers=self._headers(),
-                )
-                if obj_resp.status_code != 200:
-                    return None
-                audio_bytes = obj_resp.content
-                await self._local.save(
-                    audio_hash,
-                    audio_bytes,
-                    mime_type,
-                    text="",
-                    language_code="",
-                    voice_name="",
-                    provider="supabase",
-                )
-                return audio_bytes, mime_type
+            obj_resp = await self._client.get(
+                f"{self._base_url}/storage/v1/object/{self._bucket}/{storage_path}",
+                headers=self._headers(),
+                timeout=10.0,
+            )
+            if obj_resp.status_code != 200:
+                return None
+            audio_bytes = obj_resp.content
+            await self._local.save(
+                audio_hash,
+                audio_bytes,
+                mime_type,
+                text="",
+                language_code="",
+                voice_name="",
+                provider="supabase",
+            )
+            return audio_bytes, mime_type
         except Exception as exc:
             logger.warning("Supabase audio cache lookup failed (falling back): %s", exc)
             return None
@@ -158,29 +166,44 @@ class SupabaseAudioStorage(AudioStorage):
         )
         storage_path = f"{audio_hash[:2]}/{audio_hash}{_ext_for_mime(mime_type)}"
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                upload_headers = self._headers(content_type=mime_type)
-                upload_headers["x-upsert"] = "true"
-                await client.post(
-                    f"{self._base_url}/storage/v1/object/{self._bucket}/{storage_path}",
-                    content=audio_bytes,
-                    headers=upload_headers,
+            upload_headers = self._headers(content_type=mime_type)
+            upload_headers["x-upsert"] = "true"
+            upload_resp = await self._client.post(
+                f"{self._base_url}/storage/v1/object/{self._bucket}/{storage_path}",
+                content=audio_bytes,
+                headers=upload_headers,
+            )
+            if upload_resp.status_code >= 400:
+                logger.warning(
+                    "Supabase audio upload failed (HTTP %s) for %s: %s",
+                    upload_resp.status_code,
+                    audio_hash,
+                    upload_resp.text[:200],
                 )
-                meta_headers = self._headers(content_type="application/json")
-                meta_headers["Prefer"] = "resolution=merge-duplicates"
-                await client.post(
-                    f"{self._base_url}/rest/v1/audio_assets",
-                    json={
-                        "hash": audio_hash,
-                        "text": text,
-                        "language_code": language_code,
-                        "voice_name": voice_name,
-                        "provider": provider,
-                        "mime_type": mime_type,
-                        "storage_path": storage_path,
-                        "size_bytes": len(audio_bytes),
-                    },
-                    headers=meta_headers,
+                return
+
+            meta_headers = self._headers(content_type="application/json")
+            meta_headers["Prefer"] = "resolution=merge-duplicates"
+            meta_resp = await self._client.post(
+                f"{self._base_url}/rest/v1/audio_assets",
+                json={
+                    "hash": audio_hash,
+                    "text": text,
+                    "language_code": language_code,
+                    "voice_name": voice_name,
+                    "provider": provider,
+                    "mime_type": mime_type,
+                    "storage_path": storage_path,
+                    "size_bytes": len(audio_bytes),
+                },
+                headers=meta_headers,
+            )
+            if meta_resp.status_code >= 400:
+                logger.warning(
+                    "Supabase audio_assets metadata upsert failed (HTTP %s) for %s: %s",
+                    meta_resp.status_code,
+                    audio_hash,
+                    meta_resp.text[:200],
                 )
         except Exception as exc:
             logger.warning("Supabase audio cache mirror failed (local copy kept): %s", exc)

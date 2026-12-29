@@ -5,10 +5,7 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_FALLBACK_MODELS = (
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-)
+DEFAULT_FALLBACK_MODELS = ("gemini-3.1-flash-lite",)
 
 _PLACEHOLDER_MARKERS = ("your_", "_here", "your-project-ref")
 
@@ -42,7 +39,14 @@ class Settings(BaseSettings):
     gemini_fallback_models: list[str] = Field(default_factory=lambda: list(DEFAULT_FALLBACK_MODELS))
     gemini_timeout_seconds: float = Field(default=15.0)
 
-    # Google Cloud TTS (Chirp 3: HD)
+    # TTS Engine (auto = Kokoro-82M when model files exist -> Chirp 3 -> local_wav)
+    tts_provider: Literal["auto", "kokoro", "chirp3", "local_wav"] = Field(default="auto")
+    kokoro_model_path: str = Field(default="")
+    kokoro_voices_path: str = Field(default="")
+    kokoro_mp3_bitrate: str = Field(default="96k")
+    audio_rate_limit_per_minute: int = Field(default=60, ge=1)
+
+    # Google Cloud TTS (Chirp 3: HD — optional legacy fallback)
     google_tts_api_key: SecretStr = Field(default=SecretStr(""))
     google_tts_access_token: SecretStr = Field(default=SecretStr(""))
     google_tts_endpoint: str = Field(
@@ -90,6 +94,49 @@ class Settings(BaseSettings):
         return _is_real_secret(self.gemini_api_key.get_secret_value())
 
     @property
+    def resolved_kokoro_model_path(self) -> Path:
+        if self.kokoro_model_path.strip():
+            return Path(self.kokoro_model_path.strip())
+        candidates = (
+            self.data_path / "models" / "kokoro-v1.0.int8.onnx",
+            Path("/app/models/kokoro-v1.0.int8.onnx"),
+        )
+        for path in candidates:
+            if path.is_file():
+                return path
+        return candidates[0]
+
+    @property
+    def resolved_kokoro_voices_path(self) -> Path:
+        if self.kokoro_voices_path.strip():
+            return Path(self.kokoro_voices_path.strip())
+        candidates = (
+            self.data_path / "models" / "voices-v1.0-pruned.bin",
+            self.data_path / "models" / "voices-v1.0.bin",
+            Path("/app/models/voices-v1.0-pruned.bin"),
+            Path("/app/models/voices-v1.0.bin"),
+        )
+        for path in candidates:
+            if path.is_file():
+                return path
+        return candidates[0]
+
+    @property
+    def is_kokoro_available(self) -> bool:
+        return (
+            self.resolved_kokoro_model_path.is_file()
+            and self.resolved_kokoro_voices_path.is_file()
+        )
+
+    @property
+    def is_kokoro_configured(self) -> bool:
+        if self.tts_provider == "kokoro":
+            return True
+        if self.tts_provider == "auto":
+            return self.is_kokoro_available
+        return False
+
+    @property
     def is_chirp3_configured(self) -> bool:
         return _is_real_secret(self.google_tts_api_key.get_secret_value()) or _is_real_secret(
             self.google_tts_access_token.get_secret_value()
@@ -117,6 +164,12 @@ class Settings(BaseSettings):
 
     @property
     def tts_provider_name(self) -> str:
+        if self.tts_provider == "local_wav":
+            return "local_wav"
+        if self.tts_provider == "chirp3":
+            return "google_chirp3" if self.is_chirp3_configured else "local_wav"
+        if self.is_kokoro_configured:
+            return "kokoro_82m"
         return "google_chirp3" if self.is_chirp3_configured else "local_wav"
 
     @property
