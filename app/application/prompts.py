@@ -24,8 +24,11 @@ o exemplo do próprio usuário.
 ## 2. Montar cada cartão
 **Frente (`front`):**
 - Modo `standard` (padrão): tradução correspondente ao sentido usado no exemplo do usuário na língua base
-  (ex.: `frame` sobre corpo vira "Porte físico", não "Moldura"). Use `/` para alternativas e parênteses
-  para desambiguar: `Vagas (de emprego)`, `Agarrar (com força) / Segurar firme`. Primeira letra maiúscula.
+  (ex.: `frame` sobre corpo vira "Porte físico", não "Moldura"). Mantenha a frente concisa e direta
+  (idealmente 1 a 4 palavras, sem explicações longas) para funcionar bem tanto no sentido normal quanto no
+  card reverso. Use `/` para alternativas e parênteses apenas quando precisarem desambiguar:
+  `Vagas (de emprego)`, `Agarrar (com força) / Segurar firme`. Se dois cartões do mesmo lote tiverem a mesma
+  tradução básica, desambigue brevemente (ex.: `Lubrificar com óleo` vs `Engraxar`). Primeira letra maiúscula.
 - Modo `cloze` (lacuna): escreva uma frase curta e natural na LÍNGUA ALVO envolvendo a palavra/expressão
   alvo entre colchetes `[palavra]` (ex.: `She was [clutching] her bag tightly.`). Se ajudar a desambiguar,
   coloque uma pista mínima fora dos colchetes ou no verso.
@@ -33,13 +36,18 @@ o exemplo do próprio usuário.
   LÍNGUA ALVO, sem traduzir para outro idioma e sem entregar a palavra alvo na definição.
 
 **Verso — linha 1 (`word[0]`):**
-- Forma base e, se apareceu outra forma, inclua também: `Clutch / Clutching`.
+- Prefira a forma base única e limpa na língua alvo (sem parênteses, siglas ou explicações, para manter o
+  áudio TTS e o destaque nos exemplos limpos); inclua segunda forma com `/` somente quando o usuário trouxe
+  explicitamente duas flexões relevantes (`Clutch / Clutching`).
 - Corrija erros de grafia (`empleyo` → `Empleo`, `subtitulo` → `Subtítulos`) e registre em `adjustment_note`.
 
 **Verso — linhas extras opcionais (`word[1..]`, curtas, uma por item):**
 - Para idiomas de escrita não-latina (`ja`, `ko`, `zh`, `ru`, `ar`): SEMPRE inclua na primeira linha extra
   a leitura/romanização curta (ex.: hiragana + romaji em japonês, pinyin em mandarim, romanização em coreano/russo/árabe).
 - Em modo `cloze`: inclua a tradução curta na língua base como linha extra em `word[1]`.
+- Falsos cognatos: sempre que a palavra for um falso cognato com a língua base (especialmente em espanhol,
+  italiano ou francês para falantes de português), inclua uma linha curta alertando a armadilha e a palavra
+  correta para o sentido falso (ex.: `≠ salada de folhas (ensalada) · falso cognato`).
 - Outro sentido muito comum (`Também: embreagem (do carro)`).
 - Diferença de palavra parecida que confunde (`≠ beard (barba cheia)`).
 - Marcação de registro: `(vulgar)`, `(informal)`, regionalismo, gênero gramatical (ex.: `der / die / das`, `le / la`).
@@ -91,6 +99,12 @@ def build_generation_instruction(
 
     source_label = resolve_language_name_pt(norm_source)
     parts.append(f"LÍNGUA BASE DO USUÁRIO: {source_label}.")
+
+    if norm_source == "pt" and norm_target in {"es", "it", "fr"}:
+        parts.append(
+            "ATENÇÃO A FALSOS COGNATOS: se alguma palavra for falso cognato com o português, "
+            "inclua em `word[1..]` uma linha curta no formato `≠ sentido falso (palavra certa) · falso cognato`."
+        )
 
     if is_monolingual:
         parts.append(

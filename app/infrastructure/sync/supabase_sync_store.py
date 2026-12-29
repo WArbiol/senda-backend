@@ -117,7 +117,17 @@ class SupabaseSyncStore(SyncStore):
                         },
                         headers=self._headers(access_token=access_token),
                     )
-                    existing_rows = existing_resp.json() if existing_resp.status_code == 200 else []
+                    if existing_resp.status_code in (401, 403):
+                        raise SyncError(
+                            "Sessão expirada ou sem permissão no Supabase "
+                            f"(HTTP {existing_resp.status_code})."
+                        )
+                    if existing_resp.status_code >= 300:
+                        raise SyncError(
+                            f"Falha ao consultar {table}/{mut.entity_id} no Supabase "
+                            f"(HTTP {existing_resp.status_code}): {existing_resp.text[:200]}"
+                        )
+                    existing_rows = existing_resp.json()
                     normalized = _normalize_payload(mut.payload)
 
                     if mut.entity_type == "review_log":
@@ -138,6 +148,11 @@ class SupabaseSyncStore(SyncStore):
                                 prefer="resolution=ignore-duplicates",
                             ),
                         )
+                        if resp.status_code in (401, 403):
+                            raise SyncError(
+                                "Sessão expirada ou sem permissão no Supabase "
+                                f"(HTTP {resp.status_code})."
+                            )
                         if resp.status_code < 300:
                             applied += 1
                         else:
@@ -146,7 +161,10 @@ class SupabaseSyncStore(SyncStore):
                                 mut.entity_id,
                                 resp.text,
                             )
-                            skipped += 1
+                            raise SyncError(
+                                f"Falha ao salvar review_log/{mut.entity_id} no Supabase "
+                                f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                            )
                         continue
 
                     if existing_rows:
@@ -199,13 +217,21 @@ class SupabaseSyncStore(SyncStore):
                             ),
                         )
 
+                    if resp.status_code in (401, 403):
+                        raise SyncError(
+                            "Sessão expirada ou sem permissão no Supabase "
+                            f"(HTTP {resp.status_code})."
+                        )
                     if resp.status_code < 300:
                         applied += 1
                     else:
                         logger.warning(
                             "Supabase push failed for %s/%s: %s", table, mut.entity_id, resp.text
                         )
-                        skipped += 1
+                        raise SyncError(
+                            f"Falha ao salvar {table}/{mut.entity_id} no Supabase "
+                            f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                        )
         except httpx.HTTPError as exc:
             raise SyncError(f"Erro ao sincronizar com Supabase: {exc}") from exc
 
@@ -302,12 +328,15 @@ class SupabaseSyncStore(SyncStore):
                             break
                         if resp.status_code not in (200, 206):
                             logger.warning(
-                                "Supabase pull skipped table %s (HTTP %s): %s",
+                                "Supabase pull failed for table %s (HTTP %s): %s",
                                 table,
                                 resp.status_code,
                                 resp.text[:200],
                             )
-                            break
+                            raise SyncError(
+                                f"Falha ao puxar tabela {table} do Supabase "
+                                f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                            )
                         batch = resp.json()
                         if not isinstance(batch, list) or not batch:
                             break

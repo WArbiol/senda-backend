@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import AsyncClient
 
+from app.application.prompts import SYSTEM_PROMPT, build_generation_instruction
 from app.domain.cards import ExamplePair, Flashcard, GenerationResult
 from app.domain.exceptions import QuotaExceededError
 from app.infrastructure.llm.gemini_card_generator import GeminiCardGenerator
@@ -259,3 +260,23 @@ async def test_generate_cards_supports_multilanguage_cloze_and_monolingual(
     assert mono_resp.status_code == 200
     assert mono_resp.json()["language"] == "en"
     assert "expression meaning" in mono_resp.json()["cards"][0]["front"].lower()
+
+
+def test_prompts_include_bidirectional_and_false_cognate_guidelines() -> None:
+    assert "falso cognato" in SYSTEM_PROMPT.lower()
+    assert "card reverso" in SYSTEM_PROMPT.lower()
+    assert "áudio tts" in SYSTEM_PROMPT.lower()
+
+    es_instruction = build_generation_instruction(
+        "polvo\nvaso",
+        forced_language="es",
+        source_language="pt",
+    )
+    assert "FALSOS COGNATOS" in es_instruction
+
+    en_instruction = build_generation_instruction(
+        "stubble",
+        forced_language="en",
+        source_language="pt",
+    )
+    assert "FALSOS COGNATOS" not in en_instruction
