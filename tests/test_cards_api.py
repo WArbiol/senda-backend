@@ -280,3 +280,262 @@ def test_prompts_include_bidirectional_and_false_cognate_guidelines() -> None:
         source_language="pt",
     )
     assert "FALSOS COGNATOS" not in en_instruction
+
+
+def _sample_flashcard_dict(word: str = "Stubble") -> dict[str, object]:
+    return {
+        "front": "Barba por fazer",
+        "word": [word],
+        "examples": [
+            {"target": f"Example {i} with {word}.", "translation": f"Exemplo {i}."}
+            for i in range(1, 6)
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_cards_request_validation_bounds_return_422(client: AsyncClient) -> None:
+    # 1. text > 12000
+    r_text = await client.post(
+        "/api/v1/cards/generate",
+        json={"text": "a" * 12001},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_text.status_code == 422
+
+    # 2. image_base64 > 7_000_000 chars
+    r_b64_len = await client.post(
+        "/api/v1/cards/generate",
+        json={
+            "text": "",
+            "image_base64": "A" * 7_000_001,
+            "image_mime_type": "image/jpeg",
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_b64_len.status_code == 422
+
+    # 3. Decoded image bytes > 4_500_000 (6_000_004 chars <= 7M, but 4_500_001 decoded bytes)
+    oversized_decoded_b64 = base64.b64encode(b"\x00" * 4_500_001).decode("ascii")
+    assert len(oversized_decoded_b64) <= 7_000_000
+    r_decoded = await client.post(
+        "/api/v1/cards/generate",
+        json={
+            "text": "",
+            "image_base64": oversized_decoded_b64,
+            "image_mime_type": "image/png",
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_decoded.status_code == 422
+
+    # 4. Disallowed image_mime_type (image/gif, image/svg+xml)
+    small_b64 = base64.b64encode(b"GIF89a").decode("ascii")
+    for bad_mime in ("image/gif", "image/svg+xml"):
+        r_mime = await client.post(
+            "/api/v1/cards/generate",
+            json={"text": "", "image_base64": small_b64, "image_mime_type": bad_mime},
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert r_mime.status_code == 422
+
+    # 5. existing_words > 5000
+    r_words = await client.post(
+        "/api/v1/cards/generate",
+        json={"text": "stubble", "existing_words": ["w"] * 5001},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_words.status_code == 422
+
+    # 6. edit cards > 50
+    r_edit_cards = await client.post(
+        "/api/v1/cards/edit",
+        json={
+            "cards": [_sample_flashcard_dict(f"Word{i}") for i in range(51)],
+            "language": "en",
+            "instruction": "Mais curto",
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_edit_cards.status_code == 422
+
+    # 7. edit instruction > 2000
+    r_instr = await client.post(
+        "/api/v1/cards/edit",
+        json={
+            "cards": [_sample_flashcard_dict()],
+            "language": "en",
+            "instruction": "x" * 2001,
+        },
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_instr.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_cards_generate_and_edit_enforce_rate_limit_429_with_retry_after(
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
+
+    from httpx import ASGITransport
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    assert isinstance(tmp_path, Path)
+
+    for endpoint, payload in (
+        ("/api/v1/cards/generate", {"text": "stubble", "forced_language": "en"}),
+        (
+            "/api/v1/cards/edit",
+            {
+                "cards": [_sample_flashcard_dict()],
+                "language": "en",
+                "instruction": "Deixa mais informal",
+            },
+        ),
+    ):
+        settings = Settings(
+            app_env="development",
+            data_dir=str(tmp_path / endpoint.rsplit("/", 1)[-1]),
+            tts_provider="local_wav",
+            gemini_api_key="",
+            google_tts_api_key="",
+            supabase_url="",
+            supabase_service_role_key="",
+        )
+        app = create_app(settings_override=settings)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            saw_429 = False
+            for _ in range(25):
+                resp = await ac.post(
+                    endpoint,
+                    json=payload,
+                    headers={"Authorization": "Bearer dev-local-token"},
+                )
+                if resp.status_code == 429:
+                    assert int(resp.headers.get("retry-after", "0")) >= 1
+                    saw_429 = True
+                    break
+                assert resp.status_code == 200
+            assert saw_429, f"Expected HTTP 429 rate limit on {endpoint}"
+
+
+@pytest.mark.asyncio
+async def test_gemini_generator_markdown_fences_max_tokens_500_fallback_and_sanitized_errors() -> (
+    None
+):
+    from google.genai import errors as genai_errors
+
+    from app.domain.exceptions import CardGenerationError
+
+    valid_json = GenerationResult(
+        language="en",
+        cards=[
+            Flashcard(
+                front="Barba por fazer",
+                word=["Stubble"],
+                examples=[
+                    ExamplePair(target=f"Example {i} stubble.", translation=f"Frase {i}.")
+                    for i in range(1, 6)
+                ],
+            )
+        ],
+    ).model_dump_json()
+
+    # 1. Markdown fences + prose around JSON when response.parsed is None
+    fenced_text = f"Aqui estão os flashcards:\n```json\n{valid_json}\n```\nBons estudos!"
+    gen_fenced = GeminiCardGenerator(
+        api_key="dummy-key",
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite"],
+        client=SimpleNamespace(
+            aio=SimpleNamespace(
+                models=SimpleNamespace(
+                    generate_content=AsyncMock(
+                        return_value=SimpleNamespace(
+                            parsed=None,
+                            text=fenced_text,
+                            candidates=[SimpleNamespace(finish_reason="STOP")],
+                        )
+                    )
+                )
+            )
+        ),
+    )
+    res_fenced = await gen_fenced.generate(text="stubble", forced_language="en")
+    assert res_fenced.language == "en"
+    assert len(res_fenced.cards) == 1
+
+    # 2. HTTP 500 APIError triggers fallback model
+    mock_500_then_ok = AsyncMock(
+        side_effect=[
+            genai_errors.APIError(500, {"error": {"message": "Internal error"}}),
+            SimpleNamespace(
+                parsed=GenerationResult.model_validate_json(valid_json),
+                text=None,
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+            ),
+        ]
+    )
+    gen_500 = GeminiCardGenerator(
+        api_key="dummy-key",
+        model="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite"],
+        client=SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=mock_500_then_ok))
+        ),
+    )
+    res_500 = await gen_500.generate(text="stubble", forced_language="en")
+    assert len(res_500.cards) == 1
+    assert mock_500_then_ok.await_count == 2
+
+    # 3. finish_reason == MAX_TOKENS returns friendly PT-BR error
+    gen_max_tokens = GeminiCardGenerator(
+        api_key="dummy-key",
+        model="gemini-3.5-flash-lite",
+        fallback_models=[],
+        client=SimpleNamespace(
+            aio=SimpleNamespace(
+                models=SimpleNamespace(
+                    generate_content=AsyncMock(
+                        return_value=SimpleNamespace(
+                            parsed=None,
+                            text='{"language": "en", "cards": [',
+                            candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                        )
+                    )
+                )
+            )
+        ),
+    )
+    with pytest.raises(CardGenerationError) as max_exc:
+        await gen_max_tokens.generate(text="stubble")
+    msg_lower = str(max_exc.value).lower()
+    assert "longo" in msg_lower or "divida" in msg_lower or "menor" in msg_lower
+
+    # 4. Technical Pydantic ValidationError details are sanitized (no raw traceback/schema dump)
+    gen_bad_pydantic = GeminiCardGenerator(
+        api_key="dummy-key",
+        model="gemini-3.5-flash-lite",
+        fallback_models=[],
+        client=SimpleNamespace(
+            aio=SimpleNamespace(
+                models=SimpleNamespace(
+                    generate_content=AsyncMock(
+                        return_value=SimpleNamespace(
+                            parsed=None,
+                            text='{"language": "en", "cards": [{"front": ""}]}',
+                            candidates=[SimpleNamespace(finish_reason="STOP")],
+                        )
+                    )
+                )
+            )
+        ),
+    )
+    with pytest.raises(CardGenerationError) as val_exc:
+        await gen_bad_pydantic.generate(text="stubble")
+    assert "validation error for GenerationResult" not in str(val_exc.value)
+    assert "pydantic" not in str(val_exc.value).lower()

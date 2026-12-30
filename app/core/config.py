@@ -26,12 +26,15 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_env: Literal["development", "staging", "production"] = Field(default="development")
+    app_env: Literal["development", "staging", "production"] = Field(default="production")
     app_host: str = Field(default="127.0.0.1")
     app_port: int = Field(default=8000)
     cors_origins: str = Field(default="*")
     public_base_url: str = Field(default="http://127.0.0.1:8000")
     data_dir: str = Field(default="data")
+    cards_rate_limit_per_minute: int = Field(default=20, ge=1)
+    fsrs_rate_limit_per_minute: int = Field(default=10, ge=1)
+    import_rate_limit_per_minute: int = Field(default=10, ge=1)
 
     # Gemini LLM
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
@@ -73,9 +76,14 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        if self.app_env == "development" or self.cors_origins.strip() == "*":
+        raw = self.cors_origins.strip()
+        if self.app_env == "production":
+            if not raw or raw == "*":
+                return []
+            return [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+        if self.app_env == "development" or raw == "*":
             return ["*"]
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [o.strip() for o in raw.split(",") if o.strip()]
 
     @property
     def data_path(self) -> Path:

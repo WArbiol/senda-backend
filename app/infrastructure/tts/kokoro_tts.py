@@ -154,6 +154,9 @@ class KokoroTTSProvider(TTSProvider):
             logger.error("Kokoro-82M inference error: %s", exc)
             raise TTSProviderError(f"Erro na síntese Kokoro-82M: {exc}") from exc
 
+        if samples is None or len(samples) == 0:
+            raise TTSProviderError("Kokoro-82M retornou áudio vazio para o texto informado.")
+
         return self._mp3_encoder(samples, int(sample_rate), self._mp3_bitrate)
 
     async def synthesize(

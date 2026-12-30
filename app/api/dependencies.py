@@ -28,6 +28,9 @@ class AppContainer:
     audio_storage: AudioStorage
     sync_store: SyncStore
     audio_rate_limiter: SlidingWindowRateLimiter
+    cards_rate_limiter: SlidingWindowRateLimiter
+    fsrs_rate_limiter: SlidingWindowRateLimiter
+    import_rate_limiter: SlidingWindowRateLimiter
     generate_cards_uc: GenerateCardsUseCase
     edit_cards_uc: EditCardsUseCase
     synthesize_audio_uc: SynthesizeAudioUseCase
@@ -78,6 +81,18 @@ def build_container(settings: Settings) -> AppContainer:
         max_units=settings.audio_rate_limit_per_minute,
         window_seconds=60.0,
     )
+    cards_rate_limiter = SlidingWindowRateLimiter(
+        max_units=settings.cards_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
+    fsrs_rate_limiter = SlidingWindowRateLimiter(
+        max_units=settings.fsrs_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
+    import_rate_limiter = SlidingWindowRateLimiter(
+        max_units=settings.import_rate_limit_per_minute,
+        window_seconds=60.0,
+    )
 
     local_audio = LocalDiskAudioStorage(settings.audio_cache_dir)
     if settings.is_supabase_service_role_configured:
@@ -106,6 +121,9 @@ def build_container(settings: Settings) -> AppContainer:
         audio_storage=audio_storage,
         sync_store=sync_store,
         audio_rate_limiter=audio_rate_limiter,
+        cards_rate_limiter=cards_rate_limiter,
+        fsrs_rate_limiter=fsrs_rate_limiter,
+        import_rate_limiter=import_rate_limiter,
         generate_cards_uc=GenerateCardsUseCase(card_generator),
         edit_cards_uc=EditCardsUseCase(card_generator),
         synthesize_audio_uc=SynthesizeAudioUseCase(

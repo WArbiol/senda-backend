@@ -488,3 +488,109 @@ async def test_audio_synthesize_raw_single_round_trip_and_cache(client: AsyncCli
     assert second.headers["x-audio-cached"] == "true"
     assert second.headers["x-audio-hash"] == first.headers["x-audio-hash"]
     assert second.content == first.content
+
+
+@pytest.mark.asyncio
+async def test_kokoro_tts_provider_empty_samples_raises_tts_provider_error(
+    tmp_path: Path,
+) -> None:
+    from app.domain.exceptions import TTSProviderError
+
+    clear_kokoro_singleton_cache()
+
+    class _EmptySamplesEngine:
+        def create(
+            self,
+            _text: str,
+            *,
+            voice: str,
+            speed: float = 1.0,
+            lang: str = "en-us",
+        ) -> tuple[np.ndarray, int]:
+            return np.array([], dtype=np.float32), 24000
+
+    encoder_called = False
+
+    def _fail_if_called(_samples: np.ndarray, _sr: int, _bitrate: str) -> bytes:
+        nonlocal encoder_called
+        encoder_called = True
+        return b"SHOULD_NOT_ENCODE"
+
+    provider = KokoroTTSProvider(
+        model_path=tmp_path / "kokoro-empty.onnx",
+        voices_path=tmp_path / "voices-empty.bin",
+        engine_factory=lambda _m, _v: _EmptySamplesEngine(),
+        mp3_encoder=_fail_if_called,
+    )
+    try:
+        with pytest.raises(TTSProviderError):
+            await provider.synthesize("...", "en-US", "af_heart")
+        assert encoder_called is False
+    finally:
+        clear_kokoro_singleton_cache()
+
+
+@pytest.mark.asyncio
+async def test_local_disk_audio_storage_enforces_lru_caps_and_atomic_write(
+    tmp_path: Path,
+) -> None:
+    # 1. max_entries LRU eviction (get() refreshes recency)
+    cache_dir = tmp_path / "lru_entries"
+    storage = LocalDiskAudioStorage(cache_dir, max_entries=3, max_bytes=10_000)
+
+    for idx in range(3):
+        await storage.save(
+            f"{idx:064x}",
+            b"audio-" + bytes([idx]) * 10,
+            "audio/mpeg",
+            text=f"w{idx}",
+            language_code="en-US",
+            voice_name="af_heart",
+            provider="kokoro_82m",
+        )
+
+    # Touch entry 0 so entry 1 becomes the least recently used
+    assert await storage.get(f"{0:064x}") is not None
+
+    # Save entry 3 -> must evict entry 1 (LRU), keeping 0, 2, 3
+    await storage.save(
+        f"{3:064x}",
+        b"audio-" + b"\x03" * 10,
+        "audio/mpeg",
+        text="w3",
+        language_code="en-US",
+        voice_name="af_heart",
+        provider="kokoro_82m",
+    )
+    assert await storage.get(f"{0:064x}") is not None
+    assert await storage.get(f"{1:064x}") is None
+    assert await storage.get(f"{2:064x}") is not None
+    assert await storage.get(f"{3:064x}") is not None
+
+    # 2. max_bytes eviction
+    bytes_dir = tmp_path / "lru_bytes"
+    byte_storage = LocalDiskAudioStorage(bytes_dir, max_entries=100, max_bytes=100)
+    await byte_storage.save(
+        "a" * 64,
+        b"x" * 60,
+        "audio/mpeg",
+        text="a",
+        language_code="en-US",
+        voice_name="af_heart",
+        provider="kokoro_82m",
+    )
+    await byte_storage.save(
+        "b" * 64,
+        b"y" * 60,
+        "audio/mpeg",
+        text="b",
+        language_code="en-US",
+        voice_name="af_heart",
+        provider="kokoro_82m",
+    )
+    assert await byte_storage.get("a" * 64) is None
+    assert await byte_storage.get("b" * 64) is not None
+
+    # 3. Atomic write leaves no stray .tmp files
+    assert list(cache_dir.glob("*.tmp*")) == []
+    assert list(bytes_dir.glob("*.tmp*")) == []

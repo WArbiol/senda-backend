@@ -3,7 +3,7 @@ from datetime import datetime
 
 from app.domain.audio import SynthesizedAudio
 from app.domain.cards import CardStyle, Flashcard, GenerationResult
-from app.domain.sync import SyncMutation, SyncRecord
+from app.domain.sync import SyncMutation, SyncPushItemResult, SyncRecord
 
 
 class CardGenerator(ABC):
@@ -89,6 +89,21 @@ class SyncStore(ABC):
         """Apply mutations for user_id respecting LWW and append-only review_logs.
         Returns (applied_count, skipped_count).
         """
+
+    async def push_detailed(
+        self,
+        user_id: str,
+        mutations: list[SyncMutation],
+        *,
+        access_token: str | None = None,
+    ) -> tuple[int, int, list[SyncPushItemResult]]:
+        """Apply mutations and return (applied, skipped, per_item_results)."""
+        applied, skipped = await self.push(
+            user_id,
+            mutations,
+            access_token=access_token,
+        )
+        return applied, skipped, []
 
     @abstractmethod
     async def pull(

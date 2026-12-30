@@ -27,6 +27,7 @@ _BLOCK_END_RE = re.compile(r"</(?:div|p|li)>", re.IGNORECASE)
 _BLOCK_START_RE = re.compile(r"<(?:div|p|li)[^>]*>", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
 _DIVIDER_RE = re.compile(r"^[_—–\-=*·\s]+$")
+MAX_SQLITE_BYTES = 150 * 1024 * 1024
 
 
 class ApkgImportSampleCard(BaseModel):
@@ -212,19 +213,47 @@ def _detect_deck_language(deck_name: str, parsed_notes: list[dict[str, Any]]) ->
     return "es" if es_score > en_score else "en"
 
 
+def _read_stream_limited(stream: Any, max_bytes: int, error_message: str) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise CardGenerationError(error_message)
+    return bytes(buf)
+
+
 def _extract_sqlite_bytes(apkg_bytes: bytes) -> bytes:
     try:
         with zipfile.ZipFile(io.BytesIO(apkg_bytes), "r") as zf:
             names = set(zf.namelist())
             if "collection.anki21b" in names:
-                raw = zf.read("collection.anki21b")
                 dctx = zstandard.ZstdDecompressor()
-                with dctx.stream_reader(raw) as reader:
-                    return reader.read()
+                with (
+                    zf.open("collection.anki21b", "r") as raw_stream,
+                    dctx.stream_reader(raw_stream) as reader,
+                ):
+                    return _read_stream_limited(
+                        reader,
+                        MAX_SQLITE_BYTES,
+                        "Banco collection.anki21b excede o limite de 150 MB descomprimido.",
+                    )
             if "collection.anki21" in names:
-                return zf.read("collection.anki21")
+                with zf.open("collection.anki21", "r") as stream:
+                    return _read_stream_limited(
+                        stream,
+                        MAX_SQLITE_BYTES,
+                        "Banco collection.anki21 excede o limite de 150 MB descomprimido.",
+                    )
             if "collection.anki2" in names:
-                return zf.read("collection.anki2")
+                with zf.open("collection.anki2", "r") as stream:
+                    return _read_stream_limited(
+                        stream,
+                        MAX_SQLITE_BYTES,
+                        "Banco collection.anki2 excede o limite de 150 MB descomprimido.",
+                    )
     except zipfile.BadZipFile as exc:
         raise CardGenerationError("Arquivo .apkg inválido ou corrompido.") from exc
     except zstandard.ZstdError as exc:
@@ -530,6 +559,8 @@ class ImportApkgUseCase:
                     "deck_id": deck_id,
                     "rating": rating,
                     "state_before": _map_revlog_state(int(rev_type)),
+                    "stability_before": None,
+                    "difficulty_before": None,
                     "scheduled_days": sched_days,
                     "elapsed_days": elapsed_days,
                     "duration_ms": max(0, int(time_ms)),

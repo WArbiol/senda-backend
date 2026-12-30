@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -21,6 +22,7 @@ from app.domain.exceptions import CardGenerationError, QuotaExceededError
 logger = logging.getLogger(__name__)
 
 OVERLOAD_KEYWORDS = (
+    "500",
     "503",
     "429",
     "overloaded",
@@ -30,13 +32,35 @@ OVERLOAD_KEYWORDS = (
     "timeout",
 )
 
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_payload(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    fence_match = _CODE_FENCE_RE.search(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if 0 <= start < end:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+def _is_max_tokens_finish(response: Any) -> bool:
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return False
+    reason = getattr(candidates[0], "finish_reason", None)
+    return "MAX_TOKENS" in str(reason).upper()
+
 
 def is_overload_or_spike(exception: Exception) -> bool:
     """Return True for transient availability/quota/timeout or retired-model (404) errors."""
     if isinstance(exception, (TimeoutError, asyncio.TimeoutError)):
         return True
     if isinstance(exception, genai_errors.APIError):
-        return getattr(exception, "code", None) in (404, 429, 502, 503, 504)
+        return getattr(exception, "code", None) in (404, 429, 500, 502, 503, 504)
     err_str = str(exception).lower()
     return any(keyword in err_str for keyword in OVERLOAD_KEYWORDS)
 
@@ -202,7 +226,9 @@ class GeminiCardGenerator(CardGenerator):
 
                 if not is_overload_or_spike(exc):
                     logger.error("Erro irrecuperável no Gemini com modelo %s: %s", model, exc)
-                    raise CardGenerationError(f"Erro na API do Gemini: {exc}") from exc
+                    raise CardGenerationError(
+                        "Não foi possível gerar os flashcards no momento. Tente novamente."
+                    ) from exc
 
                 next_model = self._models[idx + 1] if idx + 1 < len(self._models) else None
                 if next_model:
@@ -219,19 +245,29 @@ class GeminiCardGenerator(CardGenerator):
                     "Cota da API do Gemini atingida em todos os modelos da cascata (429). "
                     "Tente novamente mais tarde."
                 ) from last_error
+            logger.error("Cascata Gemini falhou em todos os modelos: %s", last_error)
             raise CardGenerationError(
-                f"Todos os modelos da cascata Gemini falharam. Último erro: {last_error}"
+                "Serviço de geração temporariamente indisponível. Tente novamente em instantes."
             ) from last_error
 
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, GenerationResult):
             return parsed
 
+        if _is_max_tokens_finish(response):
+            raise CardGenerationError(
+                "O texto enviado é muito longo para processar de uma vez. Divida em partes menores."
+            )
+
         raw_text = getattr(response, "text", None)
         if not raw_text:
             raise CardGenerationError("Gemini retornou resposta vazia.")
 
+        cleaned_json = _extract_json_payload(raw_text)
         try:
-            return GenerationResult.model_validate_json(raw_text)
+            return GenerationResult.model_validate_json(cleaned_json)
         except Exception as exc:
-            raise CardGenerationError(f"Resposta inválida do Gemini: {exc}") from exc
+            logger.warning("Gemini JSON validation failed: %s", str(exc)[:300])
+            raise CardGenerationError(
+                "A IA retornou uma estrutura incompleta. Tente novamente ou reduza o texto."
+            ) from exc

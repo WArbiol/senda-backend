@@ -1,5 +1,10 @@
+import asyncio
 import json
 import logging
+import os
+import threading
+import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 import httpx
@@ -7,6 +12,9 @@ import httpx
 from app.application.gateways import AudioStorage
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_ENTRIES = 500
+_DEFAULT_MAX_BYTES = 150 * 1024 * 1024
 
 
 def _ext_for_mime(mime_type: str) -> str:
@@ -17,29 +25,151 @@ def _ext_for_mime(mime_type: str) -> str:
     return ".wav"
 
 
-class LocalDiskAudioStorage(AudioStorage):
-    """File-system backed global hash cache (data/audio_cache/)."""
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
-    def __init__(self, cache_dir: Path) -> None:
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    _atomic_write_bytes(target, text.encode("utf-8"))
+
+
+class LocalDiskAudioStorage(AudioStorage):
+    """File-system backed global hash cache (data/audio_cache/) with LRU eviction."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        max_entries: int = _DEFAULT_MAX_ENTRIES,
+        max_bytes: int = _DEFAULT_MAX_BYTES,
+    ) -> None:
         self._cache_dir = cache_dir
+        self._max_entries = max(1, max_entries)
+        self._max_bytes = max(1, max_bytes)
+        self._lock = threading.Lock()
+        self._lru_sizes: OrderedDict[str, int] | None = None
+        self._total_bytes = 0
         self._cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _meta_path(self, audio_hash: str) -> Path:
         return self._cache_dir / f"{audio_hash}.meta.json"
 
-    async def get(self, audio_hash: str) -> tuple[bytes, str] | None:
+    def _ensure_index_locked(self) -> OrderedDict[str, int]:
+        if self._lru_sizes is not None:
+            return self._lru_sizes
+        entries: list[tuple[int, str, int]] = []
+        total = 0
+        for meta_path in self._cache_dir.glob("*.meta.json"):
+            try:
+                stat = meta_path.stat()
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                audio_hash = str(meta.get("hash") or meta_path.name.removesuffix(".meta.json"))
+                audio_path = self._cache_dir / str(meta["filename"])
+                if not audio_path.exists():
+                    meta_path.unlink(missing_ok=True)
+                    continue
+                size_bytes = int(meta.get("size_bytes") or audio_path.stat().st_size)
+                entries.append((stat.st_mtime_ns, audio_hash, size_bytes))
+                total += size_bytes
+            except Exception:
+                continue
+        entries.sort(key=lambda item: item[0])
+        ordered: OrderedDict[str, int] = OrderedDict()
+        for _mtime, audio_hash, size_bytes in entries:
+            ordered[audio_hash] = size_bytes
+        self._lru_sizes = ordered
+        self._total_bytes = total
+        return ordered
+
+    def _evict_entry_locked(self, audio_hash: str, index: OrderedDict[str, int]) -> None:
+        size_bytes = index.pop(audio_hash, 0)
+        self._total_bytes = max(0, self._total_bytes - size_bytes)
         meta_path = self._meta_path(audio_hash)
-        if not meta_path.exists():
-            return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            audio_path = self._cache_dir / meta["filename"]
-            if not audio_path.exists():
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                filename = meta.get("filename")
+                if isinstance(filename, str) and filename:
+                    (self._cache_dir / filename).unlink(missing_ok=True)
+            except Exception:
+                pass
+            meta_path.unlink(missing_ok=True)
+
+    def _get_sync(self, audio_hash: str) -> tuple[bytes, str] | None:
+        with self._lock:
+            index = self._ensure_index_locked()
+            meta_path = self._meta_path(audio_hash)
+            if not meta_path.exists():
+                index.pop(audio_hash, None)
                 return None
-            return audio_path.read_bytes(), str(meta["mime_type"])
-        except Exception as exc:
-            logger.warning("Corrupt audio cache entry for %s: %s", audio_hash, exc)
-            return None
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                audio_path = self._cache_dir / meta["filename"]
+                if not audio_path.exists():
+                    self._evict_entry_locked(audio_hash, index)
+                    return None
+                data = audio_path.read_bytes()
+                os.utime(meta_path, None)
+                if audio_hash in index:
+                    index.move_to_end(audio_hash)
+                else:
+                    index[audio_hash] = len(data)
+                    self._total_bytes += len(data)
+                return data, str(meta["mime_type"])
+            except Exception as exc:
+                logger.warning("Corrupt audio cache entry for %s: %s", audio_hash, exc)
+                return None
+
+    def _save_sync(
+        self,
+        audio_hash: str,
+        audio_bytes: bytes,
+        mime_type: str,
+        text: str,
+        language_code: str,
+        voice_name: str,
+        provider: str,
+    ) -> None:
+        with self._lock:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            index = self._ensure_index_locked()
+            filename = f"{audio_hash}{_ext_for_mime(mime_type)}"
+            audio_path = self._cache_dir / filename
+            _atomic_write_bytes(audio_path, audio_bytes)
+            meta = {
+                "hash": audio_hash,
+                "filename": filename,
+                "mime_type": mime_type,
+                "text": text,
+                "language_code": language_code,
+                "voice_name": voice_name,
+                "provider": provider,
+                "size_bytes": len(audio_bytes),
+            }
+            _atomic_write_text(
+                self._meta_path(audio_hash),
+                json.dumps(meta, ensure_ascii=False),
+            )
+            old_size = index.pop(audio_hash, 0)
+            self._total_bytes = max(0, self._total_bytes - old_size) + len(audio_bytes)
+            index[audio_hash] = len(audio_bytes)
+
+            while len(index) > self._max_entries or (
+                self._total_bytes > self._max_bytes and len(index) > 1
+            ):
+                lru_hash, _lru_size = next(iter(index.items()))
+                if lru_hash == audio_hash and len(index) == 1:
+                    break
+                self._evict_entry_locked(lru_hash, index)
+
+    async def get(self, audio_hash: str) -> tuple[bytes, str] | None:
+        return await asyncio.to_thread(self._get_sync, audio_hash)
 
     async def save(
         self,
@@ -52,22 +182,15 @@ class LocalDiskAudioStorage(AudioStorage):
         voice_name: str,
         provider: str,
     ) -> None:
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{audio_hash}{_ext_for_mime(mime_type)}"
-        audio_path = self._cache_dir / filename
-        audio_path.write_bytes(audio_bytes)
-        meta = {
-            "hash": audio_hash,
-            "filename": filename,
-            "mime_type": mime_type,
-            "text": text,
-            "language_code": language_code,
-            "voice_name": voice_name,
-            "provider": provider,
-            "size_bytes": len(audio_bytes),
-        }
-        self._meta_path(audio_hash).write_text(
-            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        await asyncio.to_thread(
+            self._save_sync,
+            audio_hash,
+            audio_bytes,
+            mime_type,
+            text,
+            language_code,
+            voice_name,
+            provider,
         )
 
 
@@ -90,6 +213,9 @@ class SupabaseAudioStorage(AudioStorage):
             timeout=15.0,
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
     def _headers(self, content_type: str | None = None) -> dict[str, str]:
         headers = {

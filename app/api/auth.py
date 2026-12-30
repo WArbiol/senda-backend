@@ -25,7 +25,11 @@ class AuthContext:
 @lru_cache(maxsize=4)
 def _get_jwks_client(supabase_url: str) -> PyJWKClient:
     jwks_url = f"{supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
-    return PyJWKClient(jwks_url, cache_keys=True)
+    return PyJWKClient(jwks_url, cache_keys=True, timeout=5)
+
+
+class _ImmediateRejectJWTError(Exception):
+    """Raised when a structured JWT fails cryptographic or claim verification."""
 
 
 def _decode_supabase_jwt_local(token: str, settings: Settings) -> dict[str, object]:
@@ -36,30 +40,48 @@ def _decode_supabase_jwt_local(token: str, settings: Settings) -> dict[str, obje
         secret = settings.supabase_jwt_secret.get_secret_value().strip()
         if not secret:
             raise jwt.InvalidTokenError("HS256 JWT secret not configured locally.")
-        return dict(
-            jwt.decode(
-                token,
-                secret,
-                algorithms=["HS256"],
-                audience="authenticated",
-                leeway=10,
+        try:
+            return dict(
+                jwt.decode(
+                    token,
+                    secret,
+                    algorithms=["HS256"],
+                    audience="authenticated",
+                    leeway=10,
+                )
             )
-        )
+        except (
+            jwt.ExpiredSignatureError,
+            jwt.InvalidSignatureError,
+            jwt.InvalidAudienceError,
+            jwt.InvalidIssuerError,
+            jwt.DecodeError,
+        ) as exc:
+            raise _ImmediateRejectJWTError() from exc
 
     if alg in ("RS256", "ES256") and settings.supabase_url.strip():
         jwks_client = _get_jwks_client(settings.supabase_url)
         signing_key = jwks_client.get_signing_key_from_jwt(token)
         issuer = f"{settings.supabase_url.rstrip('/')}/auth/v1"
-        return dict(
-            jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["RS256", "ES256"],
-                audience="authenticated",
-                issuer=issuer,
-                leeway=10,
+        try:
+            return dict(
+                jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256", "ES256"],
+                    audience="authenticated",
+                    issuer=issuer,
+                    leeway=10,
+                )
             )
-        )
+        except (
+            jwt.ExpiredSignatureError,
+            jwt.InvalidSignatureError,
+            jwt.InvalidAudienceError,
+            jwt.InvalidIssuerError,
+            jwt.DecodeError,
+        ) as exc:
+            raise _ImmediateRejectJWTError() from exc
 
     raise jwt.InvalidTokenError(f"Unsupported or unconfigured JWT algorithm: {alg}")
 
@@ -115,7 +137,12 @@ async def get_auth_context(
         )
     except HTTPException:
         raise
-    except (jwt.PyJWTError, NotImplementedError, OSError) as exc:
+    except _ImmediateRejectJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+        ) from exc
+    except (jwt.PyJWKError, jwt.PyJWTError, NotImplementedError, OSError) as exc:
         verified_uid = await _verify_via_supabase_auth_api(token, settings)
         if verified_uid:
             return AuthContext(user_id=verified_uid, access_token=token)
@@ -130,7 +157,7 @@ async def get_auth_context(
                 pass
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication token: {exc}",
+            detail="Invalid authentication token.",
         ) from exc
 
 

@@ -220,3 +220,112 @@ async def test_auth_falls_back_to_supabase_user_endpoint_when_jwks_unavailable(
             headers={"Authorization": "Bearer some.es256.jwt"},
         )
         assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_settings_default_production_fail_closed_and_empty_cors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+
+    default_settings = Settings(_env_file=None, data_dir=str(tmp_path / "data"))
+    assert default_settings.app_env == "production"
+    assert default_settings.cors_origins_list == []
+
+    wildcard_prod = Settings(
+        _env_file=None,
+        app_env="production",
+        cors_origins="*",
+        data_dir=str(tmp_path / "data"),
+    )
+    assert wildcard_prod.cors_origins_list == []
+
+    app = create_app(settings_override=default_settings)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        no_header = await ac.get("/api/v1/sync/pull")
+        assert no_header.status_code == 401
+
+        dev_token = await ac.get(
+            "/api/v1/sync/pull",
+            headers={"Authorization": "Bearer dev-local-token"},
+        )
+        assert dev_token.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_expired_and_invalid_sig_es256_jwt_skip_supabase_auth_api_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    other_private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = private_key.public_key()
+    supabase_url = "https://qozqdvytejmxfcfnsyon.supabase.co"
+
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        data_dir=str(tmp_path / "data"),
+        supabase_url=supabase_url,
+        supabase_anon_key="sb_publishable_demo_key",
+        supabase_jwt_secret="",
+        supabase_service_role_key="",
+        gemini_api_key="",
+        google_tts_api_key="",
+    )
+
+    class _FakeJwksClient:
+        def get_signing_key_from_jwt(self, _token: str) -> SimpleNamespace:
+            return SimpleNamespace(key=public_key)
+
+    mock_verify_api = AsyncMock(return_value="should-never-be-called")
+    monkeypatch.setattr("app.api.auth._get_jwks_client", lambda _url: _FakeJwksClient())
+    monkeypatch.setattr("app.api.auth._verify_via_supabase_auth_api", mock_verify_api)
+
+    app = create_app(settings_override=prod_settings)
+    transport = ASGITransport(app=app)
+
+    user_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    expired_es256 = jwt.encode(
+        {
+            "sub": user_uuid,
+            "aud": "authenticated",
+            "iss": f"{supabase_url}/auth/v1",
+            "exp": datetime.now(UTC) - timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "test-es256-kid"},
+    )
+    bad_sig_es256 = jwt.encode(
+        {
+            "sub": user_uuid,
+            "aud": "authenticated",
+            "iss": f"{supabase_url}/auth/v1",
+            "exp": datetime.now(UTC) + timedelta(hours=1),
+        },
+        other_private_key,
+        algorithm="ES256",
+        headers={"kid": "test-es256-kid"},
+    )
+
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        r_exp = await ac.get(
+            "/api/v1/sync/pull",
+            headers={"Authorization": f"Bearer {expired_es256}"},
+        )
+        assert r_exp.status_code == 401
+        assert mock_verify_api.await_count == 0
+
+        r_sig = await ac.get(
+            "/api/v1/sync/pull",
+            headers={"Authorization": f"Bearer {bad_sig_es256}"},
+        )
+        assert r_sig.status_code == 401
+        assert mock_verify_api.await_count == 0

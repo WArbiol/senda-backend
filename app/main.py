@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -21,6 +24,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override if settings_override is not None else get_settings()
     container = build_container(settings)
 
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        yield
+        storage = app_instance.state.container.audio_storage
+        close_fn = getattr(storage, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
     app = FastAPI(
         title="Senda Backend API",
         version="0.1.0",
@@ -29,6 +40,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "Kokoro-82M neural TTS with global SHA-256 hash cache, FSRS weight "
             "optimization, and LWW / append-only Delta Sync."
         ),
+        lifespan=lifespan,
     )
     app.state.container = container
 

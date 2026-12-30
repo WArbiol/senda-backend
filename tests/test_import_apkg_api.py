@@ -149,3 +149,115 @@ async def test_import_apkg_extracts_embedded_media_image(client: AsyncClient) ->
     )
     assert note_rec["payload"]["front"] == "Lista expansível"
     assert note_rec["payload"]["image_data"].startswith("data:image/svg+xml;utf8,")
+
+
+@pytest.mark.parametrize(
+    "xss_svg",
+    [
+        "<svg/onload=alert(1)></svg>",
+        (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<rect/onclick="alert(1)" width="10" height="10"/></svg>'
+        ),
+        '<svg xmlns="http://www.w3.org/2000/svg"><scr<script>ipt>alert(1)</script></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><animate/onbegin=alert(1)/></svg>',
+        (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<a href="&#106;avascript:alert(1)"><rect width="10" height="10"/></a></svg>'
+        ),
+        (
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<image href="data:text/html,<script>alert(1)</script>"/></svg>'
+        ),
+        (
+            '<!DOCTYPE svg [<!ENTITY xxe "evil">]>'
+            '<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>'
+        ),
+    ],
+)
+def test_sanitize_svg_blocks_all_xss_and_dtd_vectors(xss_svg: str) -> None:
+    import urllib.parse
+
+    from app.domain.media import sanitize_card_image_data
+
+    sanitized = sanitize_card_image_data(xss_svg)
+    if sanitized is None:
+        return
+
+    assert sanitized.startswith("data:image/svg+xml;utf8,")
+    decoded = urllib.parse.unquote(sanitized.split(",", 1)[1]).lower()
+    for forbidden in (
+        "onload",
+        "onclick",
+        "onbegin",
+        "<script",
+        "javascript:",
+        "data:text/html",
+        "<!doctype",
+        "<!entity",
+        "<animate",
+    ):
+        assert forbidden not in decoded, f"Bypassed sanitizer with {forbidden!r}: {decoded}"
+
+
+@pytest.mark.asyncio
+async def test_import_apkg_rejects_deflate_bomb_zstd_bomb_and_forged_file_size(
+    client: AsyncClient,
+) -> None:
+    import struct
+
+    from app.domain.media import extract_apkg_media_map
+
+    # 1. Deflate zip-bomb (> 150 MB uncompressed SQLite entry) -> 400 or 413 without OOM
+    deflate_buf = io.BytesIO()
+    with zipfile.ZipFile(deflate_buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("collection.anki21", b"\x00" * (160 * 1024 * 1024))
+    r_deflate = await client.post(
+        "/api/v1/import/apkg",
+        files={"file": ("bomb_deflate.apkg", deflate_buf.getvalue(), "application/octet-stream")},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_deflate.status_code in (400, 413)
+
+    # 2. Zstd-bomb (> 150 MB uncompressed inside collection.anki21b) -> 400 or 413 without OOM
+    zstd_compressed = zstandard.ZstdCompressor(level=3).compress(b"\x00" * (160 * 1024 * 1024))
+    zstd_buf = io.BytesIO()
+    with zipfile.ZipFile(zstd_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("collection.anki21b", zstd_compressed)
+    r_zstd = await client.post(
+        "/api/v1/import/apkg",
+        files={"file": ("bomb_zstd.apkg", zstd_buf.getvalue(), "application/octet-stream")},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_zstd.status_code in (400, 413)
+
+    # 3. Forged file_size in ZIP header (claiming 10 bytes for a 600 KB media entry)
+    media_buf = io.BytesIO()
+    with zipfile.ZipFile(media_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("media", json.dumps({"0": "bomb.png"}))
+        zf.writestr("0", b"A" * 600_000)
+    forged_bytes = media_buf.getvalue().replace(
+        struct.pack("<I", 600_000), struct.pack("<I", 10)
+    )
+    assert "bomb.png" not in extract_apkg_media_map(forged_bytes)
+
+    # 4. Total media cap (> 30 MB across many <= 500 KB entries) is enforced
+    total_buf = io.BytesIO()
+    manifest = {str(i): f"img_{i}.png" for i in range(70)}
+    chunk_490k = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 490_000)
+    with zipfile.ZipFile(total_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("media", json.dumps(manifest))
+        for i in range(70):
+            zf.writestr(str(i), chunk_490k)
+    media_map = extract_apkg_media_map(total_buf.getvalue())
+    total_bytes = sum(len(v) for v in media_map.values())
+    assert total_bytes <= 30 * 1024 * 1024
+
+    # 5. Upload > 50 MB -> HTTP 413 Payload Too Large
+    oversized_upload = b"PK\x03\x04" + (b"\x00" * (50 * 1024 * 1024 + 1024))
+    r_upload = await client.post(
+        "/api/v1/import/apkg",
+        files={"file": ("huge.apkg", oversized_upload, "application/octet-stream")},
+        headers={"Authorization": "Bearer dev-local-token"},
+    )
+    assert r_upload.status_code == 413

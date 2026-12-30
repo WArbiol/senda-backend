@@ -1,8 +1,13 @@
+import base64
+import binascii
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 CardStyle = Literal["standard", "cloze", "monolingual"]
+
+ALLOWED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+MAX_DECODED_IMAGE_BYTES = 4_500_000
 
 
 class ExamplePair(BaseModel):
@@ -87,12 +92,20 @@ class GenerationResult(BaseModel):
 
 
 class CardGenerateRequest(BaseModel):
-    text: str = Field(default="", description="Raw WhatsApp, CSV, list, or note text.")
+    text: str = Field(
+        default="",
+        max_length=12000,
+        description="Raw WhatsApp, CSV, list, or note text.",
+    )
     image_base64: str | None = Field(
-        default=None, description="Optional base64-encoded image bytes."
+        default=None,
+        max_length=7_000_000,
+        description="Optional base64-encoded image bytes.",
     )
     image_mime_type: str | None = Field(
-        default=None, description="MIME type for image_base64 (e.g., image/jpeg, image/png)."
+        default=None,
+        max_length=64,
+        description="MIME type for image_base64 (image/jpeg, image/png, image/webp).",
     )
     forced_language: str | None = Field(
         default=None,
@@ -119,8 +132,37 @@ class CardGenerateRequest(BaseModel):
     )
     existing_words: list[str] = Field(
         default_factory=list,
+        max_length=5000,
         description="Existing words in user's deck for duplicate flagging.",
     )
+
+    @field_validator("image_mime_type")
+    @classmethod
+    def validate_image_mime(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in ALLOWED_IMAGE_MIME_TYPES:
+            raise ValueError(
+                "image_mime_type deve ser image/jpeg, image/png ou image/webp."
+            )
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_decoded_image_size(self) -> "CardGenerateRequest":
+        if self.image_base64:
+            raw_b64 = self.image_base64.split(",")[-1].strip()
+            try:
+                decoded = base64.b64decode(raw_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("image_base64 inválido.") from exc
+            if len(decoded) > MAX_DECODED_IMAGE_BYTES:
+                raise ValueError(
+                    f"Imagem excede o limite de {MAX_DECODED_IMAGE_BYTES} bytes decodificados."
+                )
+        return self
 
 
 class CardGenerateResponse(GenerationResult):
@@ -132,11 +174,11 @@ class CardGenerateResponse(GenerationResult):
 
 
 class CardEditRequest(BaseModel):
-    cards: list[Flashcard] = Field(min_length=1)
+    cards: list[Flashcard] = Field(min_length=1, max_length=50)
     language: str = Field(min_length=2, max_length=16)
     source_language: str = Field(default="pt", max_length=16)
     card_style: CardStyle = Field(default="standard")
-    instruction: str = Field(min_length=1)
+    instruction: str = Field(min_length=1, max_length=2000)
 
 
 class CardEditResponse(GenerationResult):

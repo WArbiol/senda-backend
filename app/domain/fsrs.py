@@ -18,7 +18,7 @@ class ReviewLogInput(BaseModel):
 
 class FSRSOptimizeRequest(BaseModel):
     deck_id: str = Field(min_length=1)
-    review_logs: list[ReviewLogInput] = Field(default_factory=list)
+    review_logs: list[ReviewLogInput] = Field(default_factory=list, max_length=25000)
 
 
 class FSRSOptimizeResponse(BaseModel):
